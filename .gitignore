@@ -6,6 +6,7 @@ __pycache__/
 /profile.json
 /fm-directory.json
 /local-channels.json
+/HANDOFF.md
 *.csv
 *.iq
 *.wav

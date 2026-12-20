@@ -16,7 +16,7 @@ The tuner can serve one receiver application at a time. Stop playback in other r
 | --- | --- |
 | Band scanner | FM, medium-wave AM, aviation voice, NOAA weather, shortwave, marine, amateur, and custom sweeps. View the measured spectrum, rank signals, and save results. |
 | Nearby FM | Find licensed FM transmitters within the ZIP-centered radius and compare their frequencies with your own scans. Shared frequencies require over-the-air identification. |
-| Live audio | Select or enter a frequency, choose the modulation and speaker output, and listen. Save favorites from the tuning bar. |
+| Audio monitor | Tune by frequency or step size, select gain and squelch, and see a live spectrum with input and output meters. Adjust volume, mute, try the voice EQ, or play a test tone on the selected speaker. Save favorites from the tuning bar. |
 | Aircraft radar | Receive 1090 MHz ADS-B identities, altitude, ground speed, and track. Plot paired position fixes, labeled local estimates, and short aircraft trails. |
 | Public safety | Add analog AM or NFM frequencies to a watch bank. Set its signal threshold, mark a priority channel, hold a channel, and review a local activity log. Add published clear digital channels to the optional SDRTrunk playlist. |
 | Sensors | Receive supported weather and environmental telemetry with the optional rtl_433 decoder. |
@@ -28,7 +28,7 @@ AM broadcast and shortwave need a dongle and antenna with a usable HF path. Rece
 | Tool | Installation and use |
 | --- | --- |
 | [RTL-SDR Blog tools](https://github.com/rtlsdrblog/rtl-sdr-blog) | First-run setup or `python setup_tools.py rtl`. Provides the receiver driver library and the sweep, audio, and ADS-B utilities. |
-| [SDRTrunk](https://github.com/DSheirer/sdrtrunk) + [JMBE](https://github.com/DSheirer/jmbe) | `python setup_tools.py voice`. Add clear digital channels under Public safety and click **Open digital decoder**. In SDRTrunk, use **Playlist Editor** to start a channel. If an existing playlist is active, import **Digital channels.xml** from the Radio Desk data folder. SDRTrunk also allows manual setup of clear P25 trunked systems. A single tuner can follow calls that fit its available tuner bandwidth. |
+| [SDRTrunk](https://github.com/DSheirer/sdrtrunk) + [JMBE](https://github.com/DSheirer/jmbe) | `python setup_tools.py voice`. Add clear digital channels under Public safety and click **Open digital decoder**; Radio Desk links the locally built JMBE library on launch. In SDRTrunk, use **Playlist Editor** to start a channel. If an existing playlist is active, import **Digital channels.xml** from the Radio Desk data folder. SDRTrunk also allows manual setup of clear P25 trunked systems. A single tuner can follow calls that fit its available tuner bandwidth. |
 | [rtl_433](https://github.com/merbanan/rtl_433) | `python setup_tools.py sensors`. Then start the sensor receiver under **Sensors**. The integration enables environmental sensor protocols. |
 | [SDR++](https://github.com/AlexandreRouma/SDRPlusPlus) | Set its executable path in Setup. Use **Saved channels → Open SDR++ with bookmarks**, or import a bookmark JSON file in Frequency Manager. |
 

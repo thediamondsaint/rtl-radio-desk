@@ -15,6 +15,7 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 
+from audio_monitor import AudioAnalyzer, AudioFilter
 
 class Capture:
     def __init__(self):
@@ -137,15 +138,19 @@ def receiver_error(log):
 
 
 def listen(executable, frequency, mode, device, capture, volume, notify,
-           squelch=0, quiet_timeout=None):
+           squelch=0, quiet_timeout=None, gain=32.8, equalizer=lambda: "Flat"):
     modes = {"WFM": "wbfm", "NFM": "fm", "AM": "am",
              "USB": "usb", "LSB": "lsb", "CW": "usb"}
     rate = 32_000 if mode == "WFM" else 24_000
     frequency = frequency - 700 if mode == "CW" else frequency
-    commands = [str(executable), "-f", str(frequency), "-M", modes[mode], "-g", "32.8"]
+    commands = [str(executable), "-f", str(frequency), "-M", modes[mode]]
+    if gain is not None:
+        commands += ["-g", str(gain)]
     if squelch:
         commands += ["-l", str(squelch)]
     commands.append("-")
+    analyzer = AudioAnalyzer(rate)
+    audio_filter = AudioFilter(rate)
     player = WavePlayer(device, rate)
     try:
         with tempfile.TemporaryFile() as log, subprocess.Popen(
@@ -162,23 +167,40 @@ def listen(executable, frequency, mode, device, capture, volume, notify,
                         if not capture.cancelled.is_set():
                             raise RuntimeError(receiver_error(log))
                         break
-                    audio = array.array("h", block[:len(block) & ~1])
+                    raw = array.array("h", block[:len(block) & ~1])
                     now = time.monotonic()
-                    if quiet_timeout is not None and audio:
-                        if max(map(abs, audio)) > 120:
+                    if quiet_timeout is not None and raw:
+                        if max(map(abs, raw)) > 120:
                             last_active = now
                         elif now - last_active > quiet_timeout:
                             break
-                    level = volume()
-                    if level != 1.0:
-                        audio = array.array("h", (int(sample * level) for sample in audio))
-                    if now - last_update >= 0.12 and audio:
-                        notify(max(abs(sample) for sample in audio) / 32768)
-                        last_update = time.monotonic()
+                    audio = audio_filter.apply(raw, equalizer(), volume())
                     player.write(audio.tobytes(), capture.cancelled)
+                    if now - last_update >= 0.10 and raw:
+                        notify(analyzer.read(raw, audio))
+                        last_update = time.monotonic()
             finally:
                 if demodulator.poll() is None:
                     demodulator.terminate()
+    finally:
+        player.close()
+
+
+def test_speaker(device, volume):
+    """Play a short, gently tapered tone on the selected Windows output."""
+    rate = 32_000
+    duration = 0.34
+    length = round(rate * duration)
+    fade = round(rate * 0.025)
+    amplitude = 3000 * volume
+    tone = array.array("h", (
+        int(amplitude * min(1, i / fade, (length - 1 - i) / fade)
+            * math.sin(math.tau * 660 * i / rate)) for i in range(length)
+    ))
+    player = WavePlayer(device, rate)
+    try:
+        player.write(tone.tobytes(), threading.Event())
+        time.sleep(duration + 0.11)
     finally:
         player.close()
 
@@ -439,7 +461,8 @@ class VoiceProbe:
         return 10 * math.log10((1 + channel) / (1 + floor))
 
 
-def watch_voice(executable, channels, priority, threshold, device, capture, volume, notify_level, notify_hit):
+def watch_voice(executable, channels, priority, threshold, device, capture, volume, notify_level,
+                notify_hit, equalizer=lambda: "Flat"):
     schedule = voice_schedule(channels, priority)
     if not schedule:
         return
@@ -460,7 +483,7 @@ def watch_voice(executable, channels, priority, threshold, device, capture, volu
         if channel is not None and not capture.cancelled.is_set():
             notify_hit(channel, strength)
             listen(executable, channel.hz, channel.mode, device, capture, volume,
-                   notify_level, quiet_timeout=1.15)
+                   notify_level, quiet_timeout=1.15, equalizer=equalizer)
         else:
             capture.cancelled.wait(0.08)
 

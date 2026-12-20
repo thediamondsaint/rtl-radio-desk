@@ -3,6 +3,7 @@
 import json
 import os
 import subprocess
+import sys
 import xml.etree.ElementTree as xml
 from pathlib import Path
 
@@ -16,6 +17,56 @@ TRUNK_PROFILE = Path.home() / "SDRTrunk"
 PLAYLIST_FILE = DATA_HOME / "Digital channels.xml"
 LOCAL_CHANNELS = DATA_HOME / "local-channels.json"
 XML_SCHEMA = "http://www.w3.org/2001/XMLSchema-instance"
+JMBE_PREF_KEY = r"Software\JavaSoft\Prefs\io\github\dsheirer\preference\decoder"
+JMBE_PREF_VALUE = "path.jmbe.library.1.0.0"
+
+
+def _windows_pref_encode(value):
+    """Match how Java's WindowsPreferences stores a path value in the registry."""
+    encoded = []
+    for char in value:
+        if "A" <= char <= "Z":
+            encoded.append("/" + char)
+        elif char == "\\":
+            encoded.append("//")
+        else:
+            encoded.append(char)
+    return "".join(encoded)
+
+
+def _windows_pref_decode(value):
+    decoded = []
+    index = 0
+    while index < len(value):
+        if value[index:index + 2] == "//":
+            decoded.append("\\")
+            index += 2
+        elif value[index] == "/" and index + 1 < len(value) and "A" <= value[index + 1] <= "Z":
+            decoded.append(value[index + 1])
+            index += 2
+        else:
+            decoded.append(value[index])
+            index += 1
+    return "".join(decoded)
+
+
+def configure_jmbe():
+    """Point SDRTrunk's saved preference at the JMBE codec built by setup."""
+    if sys.platform != "win32":
+        return
+    import winreg
+
+    jars = sorted((TRUNK_PROFILE / "jmbe").glob("jmbe-*.jar"))
+    if not jars:
+        return
+    jar = jars[-1]
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, JMBE_PREF_KEY) as key:
+        try:
+            current = winreg.QueryValueEx(key, JMBE_PREF_VALUE)[0]
+        except FileNotFoundError:
+            current = ""
+        if not current or not Path(_windows_pref_decode(current)).is_file():
+            winreg.SetValueEx(key, JMBE_PREF_VALUE, 0, winreg.REG_SZ, _windows_pref_encode(str(jar)))
 
 
 def channel_data(zip_code):
@@ -71,5 +122,27 @@ def launch_decoder(digital):
         if not default.exists():
             default.parent.mkdir(parents=True, exist_ok=True)
             default.write_bytes(PLAYLIST_FILE.read_bytes())
-    subprocess.Popen([os.environ.get("ComSpec", "cmd.exe"), "/d", "/c", f'""{launcher}""'],
-                     cwd=launcher.parent.parent, creationflags=subprocess.CREATE_NO_WINDOW)
+    root = launcher.parent.parent
+    java = launcher.with_name("java.exe")
+    if not java.is_file():
+        raise FileNotFoundError("The bundled SDRTrunk Java runtime was not found.")
+    try:
+        configure_jmbe()
+    except OSError:
+        pass
+    args = [
+        str(java), "--add-exports=javafx.base/com.sun.javafx.event=ALL-UNNAMED",
+        "--add-modules=jdk.incubator.vector", "--enable-preview",
+        "--enable-native-access=ALL-UNNAMED,javafx.graphics",
+        "--sun-misc-unsafe-memory-access=allow",
+        "-classpath", str(root / "lib" / "*"), "io.github.dsheirer.gui.SDRTrunk",
+    ]
+    log = TRUNK_ROOT / "startup.log"
+    with log.open("w", encoding="utf-8") as output:
+        process = subprocess.Popen(args, cwd=root, stdout=output, stderr=subprocess.STDOUT,
+                                   creationflags=subprocess.CREATE_NO_WINDOW)
+    try:
+        process.wait(timeout=1.2)
+    except subprocess.TimeoutExpired:
+        return
+    raise RuntimeError(f"SDRTrunk exited during startup. See {log}.")

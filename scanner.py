@@ -22,6 +22,7 @@ import public_safety
 import radio_profile
 import receiver
 import setup_tools
+from audio_monitor import BAND_CENTERS, FILTERS, FLOOR_DB
 
 
 RESULTS = radio_profile.DATA_HOME / "Scans"
@@ -363,7 +364,15 @@ class Scanner:
         self.signals = []
         self.last_fm = {}
         self.rows = {}
-        self.level = 0.70
+        self.level = min(1.0, max(0.0, float(profile.get("audio_volume", 0.70))))
+        self.muted = False
+        self.filter_setting = "Flat"
+        self.audio_reading = None
+        self.audio_read_at = 0.0
+        self.audio_started_at = 0.0
+        self.audio_save_job = None
+        self.active_signal = None
+        self.active_squelch = 0
         self.radius = tk.StringVar(value=str(profile["radius"]))
         self.band = tk.StringVar(value="FM broadcast")
         self.start = tk.StringVar(value="144")
@@ -374,7 +383,24 @@ class Scanner:
         self.listen_mode = tk.StringVar(value="WFM")
         self.devices = receiver.audio_devices()
         realtek = next((name for name in self.devices if "realtek" in name.lower()), "Windows default")
-        self.output = tk.StringVar(value=realtek)
+        previous_output = profile.get("audio_output")
+        self.output = tk.StringVar(value=previous_output if previous_output in self.devices else realtek)
+        self.rf_gain = tk.StringVar(value=profile.get("audio_gain", "32.8"))
+        self.squelch = tk.StringVar(value=profile.get("audio_squelch", "Auto"))
+        self.step = tk.StringVar(value="Auto")
+        self.audio_filter = tk.StringVar(value=profile.get("audio_filter", "Flat"))
+        self.filter_setting = self.audio_filter.get() if self.audio_filter.get() in FILTERS else "Flat"
+        self.volume_control = tk.DoubleVar(value=self.level)
+        self.volume_text = tk.StringVar(value=f"{self.level:.0%}")
+        self.mute_text = tk.StringVar(value="Mute")
+        self.audio_channel = tk.StringVar(value="Receiver ready")
+        self.audio_state = tk.StringVar(value="IDLE")
+        self.audio_summary = tk.StringVar(value="Waiting for audio")
+        self.squelch_detail = tk.StringVar(value="Auto uses moderate squelch on VHF/UHF AM and NFM.")
+        self.input_level_text = tk.StringVar(value="— dBFS RMS")
+        self.output_level_text = tk.StringVar(value="— dBFS peak")
+        self.input_level = tk.DoubleVar()
+        self.output_level = tk.DoubleVar()
         self.state = tk.StringVar(value="READY")
         self.status = tk.StringVar(value="Stop playback in SDR++ to free the dongle for this app.")
         self.meter = tk.DoubleVar()
@@ -413,6 +439,7 @@ class Scanner:
         style.configure("Muted.TLabel", foreground=p["muted"])
         style.configure("CardMuted.TLabel", background=p["panel"], foreground=p["muted"])
         style.configure("Heading.TLabel", font=("Segoe UI", 11, "bold"), background=p["panel"])
+        style.configure("AudioTitle.TLabel", font=("Segoe UI", 19, "bold"), background=p["panel"])
         style.configure("Title.TLabel", font=("Segoe UI", 25, "bold"))
         style.configure("State.TLabel", background=p["secondary"], foreground=p["accent"],
                         padding=(13, 7), font=("Segoe UI", 9, "bold"))
@@ -461,12 +488,15 @@ class Scanner:
 
         self.tabs = ttk.Notebook(body)
         self.tabs.pack(fill="both", expand=True)
-        explore, nearby, flight, safety, sensors, saved = (
-            ttk.Frame(self.tabs, style="Card.TFrame", padding=15) for _ in range(6))
-        for page, title in zip((explore, nearby, flight, safety, sensors, saved),
-                               ("Band scanner", "Nearby FM", "Aircraft radar", "Public safety",
+        explore, audio, nearby, flight, safety, sensors, saved = (
+            ttk.Frame(self.tabs, style="Card.TFrame", padding=15) for _ in range(7))
+        self.audio_tab = audio
+        self.flight_tab = flight
+        for page, title in zip((explore, audio, nearby, flight, safety, sensors, saved),
+                               ("Band scanner", "Audio monitor", "Nearby FM", "Aircraft radar", "Public safety",
                                 "Sensors", "Saved channels")):
             self.tabs.add(page, text=title)
+        self.build_audio(audio)
 
         controls = ttk.Frame(explore, style="Card.TFrame")
         controls.pack(fill="x", pady=(0, 12))
@@ -607,21 +637,101 @@ class Scanner:
         ttk.Label(player, text="Live audio", style="Heading.TLabel").pack(side="left", padx=(0, 8))
         tune = ttk.Entry(player, textvariable=self.frequency, width=11)
         tune.pack(side="left", padx=(0, 4))
-        tune.bind("<Return>", lambda _: self.start_listen())
+        tune.bind("<Return>", lambda _: self.start_listen(show_monitor=True))
         ttk.Label(player, text="MHz", style="CardMuted.TLabel").pack(side="left", padx=(0, 8))
-        ttk.Combobox(player, values=tuple(MODES), textvariable=self.listen_mode,
-                     state="readonly", width=5).pack(side="left", padx=(0, 8))
-        ttk.Button(player, text="Listen", style="Primary.TButton", command=self.start_listen).pack(side="left")
+        self.mode_control(player).pack(side="left", padx=(0, 8))
+        ttk.Button(player, text="Listen", style="Primary.TButton",
+                   command=lambda: self.start_listen(show_monitor=True)).pack(side="left")
         ttk.Button(player, text="Save", command=self.save_current).pack(side="left", padx=(6, 0))
         ttk.Button(player, text="Stop receiver", command=self.stop_receiver).pack(side="left", padx=6)
-        ttk.Progressbar(player, variable=self.meter, maximum=100, length=63).pack(side="right")
-        volume = ttk.Scale(player, from_=0, to=1, length=74, command=self.change_volume)
-        volume.set(self.level)
-        volume.pack(side="right", padx=(6, 8))
-        ttk.Combobox(player, values=tuple(self.devices), textvariable=self.output,
-                     state="readonly", width=21).pack(side="right")
+        ttk.Button(player, text="Monitor", command=lambda: self.tabs.select(self.audio_tab)).pack(side="left")
+        ttk.Progressbar(player, variable=self.meter, maximum=100, length=84).pack(side="right")
+        ttk.Label(player, textvariable=self.audio_summary, style="CardMuted.TLabel").pack(
+            side="right", padx=(0, 9))
+        ttk.Button(player, textvariable=self.mute_text, command=self.toggle_mute).pack(side="right", padx=7)
         ttk.Label(body, textvariable=self.status, style="Muted.TLabel", wraplength=1140).pack(
             fill="x", pady=(8, 0))
+
+    def mode_control(self, parent):
+        control = ttk.Combobox(parent, values=tuple(MODES), textvariable=self.listen_mode,
+                               state="readonly", width=5)
+        control.bind("<<ComboboxSelected>>", self.apply_tuning)
+        return control
+
+    def build_audio(self, page):
+        header = ttk.Frame(page, style="Card.TFrame")
+        header.pack(fill="x", pady=(0, 13))
+        ttk.Label(header, textvariable=self.audio_channel, style="AudioTitle.TLabel").pack(side="left")
+        ttk.Label(header, textvariable=self.audio_state, style="State.TLabel").pack(side="right")
+        control = ttk.Frame(page, style="Card.TFrame")
+        control.pack(fill="x", pady=(0, 14))
+        ttk.Button(control, text="−", width=3, command=lambda: self.step_frequency(-1)).pack(side="left")
+        frequency = ttk.Entry(control, textvariable=self.frequency, width=12)
+        frequency.pack(side="left", padx=4)
+        frequency.bind("<Return>", lambda _: self.start_listen())
+        ttk.Button(control, text="+", width=3, command=lambda: self.step_frequency(1)).pack(side="left")
+        ttk.Label(control, text="MHz", style="CardMuted.TLabel").pack(side="left", padx=(5, 10))
+        self.mode_control(control).pack(side="left", padx=(0, 12))
+        ttk.Label(control, text="Step kHz", style="CardMuted.TLabel").pack(side="left", padx=(0, 4))
+        ttk.Combobox(control, textvariable=self.step, state="readonly", width=6,
+                     values=("Auto", "0.1", "1", "5", "8.33", "10", "12.5", "25", "100", "200")).pack(
+                         side="left", padx=(0, 13))
+        ttk.Label(control, text="RF gain", style="CardMuted.TLabel").pack(side="left", padx=(0, 4))
+        gain = ttk.Combobox(control, textvariable=self.rf_gain, state="readonly", width=6,
+                            values=("Auto", "0.0", "14.4", "19.7", "25.4", "32.8", "38.6", "42.1", "49.6"))
+        gain.pack(side="left", padx=(0, 12))
+        gain.bind("<<ComboboxSelected>>", self.apply_audio_controls)
+        ttk.Label(control, text="Squelch", style="CardMuted.TLabel").pack(side="left", padx=(0, 4))
+        squelch = ttk.Combobox(control, textvariable=self.squelch, state="readonly", width=6,
+                               values=("Auto", "Off", "8", "16", "24", "32", "48", "64", "90", "120"))
+        squelch.pack(side="left")
+        squelch.bind("<<ComboboxSelected>>", self.apply_audio_controls)
+        ttk.Button(control, text="Stop", command=self.stop_receiver).pack(side="right")
+        ttk.Button(control, text="Listen", style="Primary.TButton", command=self.start_listen).pack(
+            side="right", padx=(0, 7))
+
+        middle = ttk.Frame(page, style="Card.TFrame")
+        middle.pack(fill="both", expand=True)
+        spectrum = ttk.Frame(middle, style="Card.TFrame")
+        spectrum.pack(fill="both", expand=True, side="left", padx=(0, 18))
+        ttk.Label(spectrum, text="Demodulated audio spectrum", style="Heading.TLabel").pack(anchor="w")
+        ttk.Label(spectrum, text="Input before volume and EQ · dBFS", style="CardMuted.TLabel").pack(
+            anchor="w", pady=(4, 10))
+        self.audio_graph = tk.Canvas(spectrum, background=PALETTE["bg"], highlightthickness=0)
+        self.audio_graph.pack(fill="both", expand=True)
+        self.audio_graph.bind("<Configure>", self.draw_audio)
+
+        output = ttk.Frame(middle, padding=(0, 0, 0, 4), style="Card.TFrame")
+        output.pack(fill="y", side="right")
+        ttk.Label(output, text="Speaker output", style="Heading.TLabel").pack(anchor="w")
+        device = ttk.Combobox(output, values=tuple(self.devices), textvariable=self.output,
+                              state="readonly", width=30)
+        device.pack(fill="x", pady=(6, 9))
+        device.bind("<<ComboboxSelected>>", self.apply_audio_controls)
+        controls = ttk.Frame(output, style="Card.TFrame")
+        controls.pack(fill="x", pady=(0, 7))
+        ttk.Button(controls, textvariable=self.mute_text, command=self.toggle_mute).pack(side="left")
+        self.test_button = ttk.Button(controls, text="Test speaker", command=self.test_output)
+        self.test_button.pack(side="right")
+        volume_row = ttk.Frame(output, style="Card.TFrame")
+        volume_row.pack(fill="x", pady=(8, 11))
+        ttk.Label(volume_row, text="Volume", style="CardMuted.TLabel").pack(side="left", padx=(0, 8))
+        ttk.Scale(volume_row, from_=0, to=1, variable=self.volume_control, length=135,
+                  command=self.change_volume).pack(side="left")
+        ttk.Label(volume_row, textvariable=self.volume_text, style="Card.TLabel").pack(side="right")
+        ttk.Label(output, text="Audio EQ", style="CardMuted.TLabel").pack(anchor="w")
+        eq = ttk.Combobox(output, textvariable=self.audio_filter, values=FILTERS, state="readonly", width=20)
+        eq.pack(fill="x", pady=(4, 13))
+        eq.bind("<<ComboboxSelected>>", self.apply_equalizer)
+        for label, value, text in (("Receiver input", self.input_level, self.input_level_text),
+                                   ("Speaker output", self.output_level, self.output_level_text)):
+            row = ttk.Frame(output, style="Card.TFrame")
+            row.pack(fill="x", pady=(5, 4))
+            ttk.Label(row, text=label, style="CardMuted.TLabel").pack(side="left")
+            ttk.Label(row, textvariable=text, style="Card.TLabel").pack(side="right")
+            ttk.Progressbar(output, variable=value, maximum=100, length=225).pack(fill="x", pady=(0, 9))
+        ttk.Label(output, textvariable=self.squelch_detail,
+                  style="CardMuted.TLabel", wraplength=240).pack(anchor="w", pady=(11, 0))
 
     def table(self, parent, columns, height=9, side="top", expand=True):
         box = ttk.Frame(parent, style="Card.TFrame")
@@ -798,6 +908,80 @@ class Scanner:
 
     def change_volume(self, value):
         self.level = float(value)
+        self.volume_text.set(f"{self.level:.0%}")
+        self.schedule_audio_save()
+
+    def effective_volume(self):
+        return 0.0 if self.muted else self.level
+
+    def toggle_mute(self):
+        self.muted = not self.muted
+        self.mute_text.set("Unmute" if self.muted else "Mute")
+        self.update_audio_meter()
+
+    def apply_equalizer(self, _event=None):
+        self.filter_setting = self.audio_filter.get()
+        self.schedule_audio_save()
+
+    def schedule_audio_save(self):
+        if self.audio_save_job is not None:
+            self.window.after_cancel(self.audio_save_job)
+        self.audio_save_job = self.window.after(400, self.save_audio_preferences)
+
+    def save_audio_preferences(self):
+        self.audio_save_job = None
+        self.profile.update(audio_volume=self.level, audio_output=self.output.get(),
+                            audio_gain=self.rf_gain.get(), audio_squelch=self.squelch.get(),
+                            audio_filter=self.filter_setting)
+        try:
+            radio_profile.write_json(radio_profile.PROFILES, self.profile)
+        except OSError as error:
+            self.status.set(f"Could not save audio preferences. {error}")
+
+    def squelch_for(self, signal):
+        setting = self.squelch.get()
+        if setting == "Auto":
+            return 24 if signal.hz >= 30_000_000 and signal.mode in ("AM", "NFM") else 0
+        return 0 if setting == "Off" else int(setting)
+
+    def step_frequency(self, direction):
+        try:
+            signal = self.tuned_signal()
+        except ValueError as error:
+            self.status.set(str(error))
+            return
+        default = {"WFM": 200, "NFM": 12.5, "AM": 10 if signal.hz < 2_000_000 else 25}
+        step = default.get(signal.mode, 1) if self.step.get() == "Auto" else float(self.step.get())
+        hz = signal.hz + direction * round(step * 1000)
+        if 500_000 <= hz <= 1_766_000_000:
+            self.frequency.set(self.megahertz(hz))
+            self.apply_tuning()
+
+    def apply_tuning(self, _event=None):
+        if self.state.get() == "LIVE AUDIO":
+            self.start_listen()
+
+    def apply_audio_controls(self, _event=None):
+        self.schedule_audio_save()
+        if self.state.get() == "LIVE AUDIO" and self.active_signal:
+            self.start_listen(signal=self.active_signal)
+
+    def test_output(self):
+        if self.muted or self.level == 0:
+            self.status.set("Unmute and raise the Radio Desk volume to run the speaker test.")
+            return
+        self.test_button.state(["disabled"])
+        self.status.set(f"Playing a test tone on {self.output.get()}.")
+        threading.Thread(target=self.test_output_worker,
+                         args=(self.devices[self.output.get()], self.level), daemon=True).start()
+
+    def test_output_worker(self, device, level):
+        try:
+            receiver.test_speaker(device, level)
+        except (OSError, RuntimeError) as error:
+            self.events.put(("speaker_test", f"Speaker test failed. {error}"))
+        else:
+            self.events.put(("speaker_test", "Test tone sent to the selected speaker."))
 
     def tuned_signal(self):
         try:
@@ -826,7 +1010,23 @@ class Scanner:
             return
         self.capture = receiver.Capture()
         self.state.set(label)
-        self.meter.set(0)
+        self.audio_reading = None
+        self.active_signal = None
+        self.active_squelch = 0
+        self.audio_started_at = time.monotonic()
+        if label == "LIVE AUDIO":
+            self.active_signal, _, self.active_squelch, _ = args
+            self.audio_channel.set(f"{self.megahertz(self.active_signal.hz)} MHz  ·  {self.active_signal.mode}")
+            selected = self.squelch.get()
+            actual = str(self.active_squelch) if self.active_squelch else "off"
+            self.squelch_detail.set(f"Squelch: {actual}" + (" (Auto)" if selected == "Auto" else ""))
+        elif label == "VOICE SCAN":
+            self.audio_channel.set("Voice scan")
+            self.squelch_detail.set("Voice scan uses the bank's RF threshold.")
+        else:
+            self.audio_channel.set("Receiver ready")
+        self.update_audio_meter()
+        self.draw_audio()
         threading.Thread(target=self.worker, args=(self.capture, work, args), daemon=True).start()
 
     def worker(self, capture, work, args):
@@ -876,20 +1076,25 @@ class Scanner:
             synced = False
         self.events.put(("scan", signals, spectrum, path, synced))
 
-    def start_listen(self):
+    def start_listen(self, show_monitor=False, *, signal=None):
         try:
-            signal = self.tuned_signal()
+            signal = signal or self.tuned_signal()
             output = self.devices[self.output.get()]
+            squelch = self.squelch_for(signal)
+            gain = None if self.rf_gain.get() == "Auto" else float(self.rf_gain.get())
         except (ValueError, OverflowError, KeyError) as error:
             self.status.set(str(error))
             return
+        if show_monitor:
+            self.tabs.select(self.audio_tab)
         self.status.set(f"Listening on {self.megahertz(signal.hz)} MHz {signal.mode} · {self.output.get()}")
-        self.submit("LIVE AUDIO", self.play_audio, signal, output)
+        self.submit("LIVE AUDIO", self.play_audio, signal, output, squelch, gain)
 
-    def play_audio(self, capture, signal, output):
+    def play_audio(self, capture, signal, output, squelch, gain):
         receiver.listen(RTL_POWER.with_name("rtl_fm.exe"), signal.hz, signal.mode,
-                        output, capture, lambda: self.level,
-                        lambda peak: self.events.put(("level", peak)))
+                        output, capture, self.effective_volume,
+                        lambda reading: self.events.put(("level", reading)),
+                        squelch=squelch, gain=gain, equalizer=lambda: self.filter_setting)
 
     def start_aircraft(self):
         self.aircraft = []
@@ -996,8 +1201,9 @@ class Scanner:
     def watch(self, capture, channels, priority, threshold, output):
         receiver.watch_voice(
             RTL_POWER.with_name("rtl_fm.exe"), channels, priority, threshold, output,
-            capture, lambda: self.level, lambda peak: self.events.put(("level", peak)),
+            capture, self.effective_volume, lambda reading: self.events.put(("level", reading)),
             lambda channel, strength: self.events.put(("watch", channel, strength)),
+            equalizer=lambda: self.filter_setting,
         )
 
     def show_activity(self):
@@ -1010,6 +1216,7 @@ class Scanner:
 
     def log_activity(self, channel, strength):
         self.watch_now.set(f"Active · {channel.name} · {self.megahertz(channel.hz)} MHz")
+        self.audio_channel.set(f"{self.megahertz(channel.hz)} MHz  ·  {channel.mode}")
         RESULTS.mkdir(parents=True, exist_ok=True)
         path = RESULTS / "Voice activity.csv"
         needs_header = not path.exists()
@@ -1064,7 +1271,81 @@ class Scanner:
             self.capture.stop()
             self.status.set("Stopping receiver…")
 
+    @staticmethod
+    def meter_percent(db):
+        return max(0, min(100, (db + 60) / 60 * 100))
+
+    def update_audio_meter(self):
+        reading = self.audio_reading
+        if reading is None:
+            active = self.state.get()
+            if active == "LIVE AUDIO" and self.active_squelch and time.monotonic() - self.audio_started_at > 1.2:
+                badge, summary = "SQUELCH CLOSED", "Waiting for a stronger signal"
+            elif active == "LIVE AUDIO":
+                badge, summary = "WAITING", "Waiting for audio"
+            elif active == "VOICE SCAN":
+                badge, summary = "SCANNING", "Checking the voice bank"
+            else:
+                badge, summary = "IDLE", "Audio stopped"
+            self.input_level.set(0)
+            self.output_level.set(0)
+            self.meter.set(0)
+            self.input_level_text.set("— dBFS RMS")
+            self.output_level_text.set("— dBFS peak")
+        else:
+            output = FLOOR_DB if self.muted or self.level == 0 else reading.output_db
+            self.input_level.set(self.meter_percent(reading.rms_db))
+            self.output_level.set(self.meter_percent(output))
+            self.meter.set(self.meter_percent(output))
+            self.input_level_text.set(f"{reading.rms_db:.0f} dBFS RMS")
+            self.output_level_text.set(f"{output:.0f} dBFS peak")
+            if reading.peak_db <= FLOOR_DB and self.active_squelch > 0:
+                badge, summary = "SQUELCH CLOSED", "Waiting for a stronger signal"
+            elif reading.peak_db < -75:
+                badge, summary = "QUIET", "Audio stream open"
+            elif self.muted or self.level == 0:
+                badge, summary = "MUTED", "Input signal present"
+            else:
+                badge = "AUDIO ACTIVE"
+                summary = f"Output {output:.0f} dBFS"
+                if reading.peak_db > -0.15:
+                    summary += " · input clipping"
+        self.audio_state.set(badge)
+        self.audio_summary.set(summary)
+
+    def draw_audio(self, _event=None):
+        graph = self.audio_graph
+        graph.delete("all")
+        p = PALETTE
+        w, h = graph.winfo_width(), graph.winfo_height()
+        if w < 160 or h < 80:
+            return
+        left, right, top, bottom = 44, w - 18, 19, h - 32
+        for db in (0, -12, -24, -36, -48, -60, -72):
+            y = top + (-db / 72) * (bottom - top)
+            graph.create_line(left, y, right, y, fill=p["line"])
+            graph.create_text(left - 7, y, text=str(db), anchor="e", fill=p["muted"],
+                              font=("Segoe UI", 9))
+        band_width = (right - left) / len(BAND_CENTERS)
+        reading = self.audio_reading
+        for index, frequency in enumerate(BAND_CENTERS):
+            center = left + band_width * (index + 0.5)
+            label = f"{frequency // 1000}k" if frequency >= 1000 else str(frequency)
+            graph.create_text(center, bottom + 15, text=label, fill=p["muted"],
+                              font=("Segoe UI", 9))
+            width = band_width * 0.29
+            graph.create_rectangle(center - width, top, center + width, bottom,
+                                   fill="#14273a", outline="")
+            if reading:
+                value = max(-72, min(0, reading.bands[index]))
+                y = top + (-value / 72) * (bottom - top)
+                graph.create_rectangle(center - width, y, center + width, bottom,
+                                       fill=p["accent"], outline="")
+        graph.create_text(right, bottom + 15, text="Hz", anchor="e", fill=p["muted"],
+                          font=("Segoe UI", 8))
+
     def poll(self):
+        redraw_audio = False
         while True:
             try:
                 message = self.events.get_nowait()
@@ -1074,7 +1355,11 @@ class Scanner:
                 stopped = self.capture.cancelled.is_set()
                 self.capture = None
                 self.state.set("READY")
-                self.meter.set(0)
+                self.active_signal = None
+                self.active_squelch = 0
+                self.audio_reading = None
+                self.audio_channel.set("Receiver ready")
+                redraw_audio = True
                 if message[1]:
                     self.status.set(message[1])
                 elif stopped:
@@ -1090,7 +1375,12 @@ class Scanner:
                                      "AIRCRAFT RX": "Listening for aircraft frames…"}.get(label, "Switching receiver…"))
                     self.submit(label, work, *args)
             elif message[0] == "level":
-                self.meter.set(message[1] * 100)
+                self.audio_reading = message[1]
+                self.audio_read_at = time.monotonic()
+                redraw_audio = True
+            elif message[0] == "speaker_test":
+                self.test_button.state(["!disabled"])
+                self.status.set(message[1])
             elif message[0] == "aircraft":
                 self.aircraft = message[1]
             elif message[0] == "watch":
@@ -1111,9 +1401,18 @@ class Scanner:
                           "CSV and SDR++ bookmarks saved." if signals else
                           "Try a lower threshold or check antenna coverage.")
                 self.status.set(f"{len(signals)} signals · {path.name} · {remark}")
-        if self.tabs.index(self.tabs.select()) == 2:
+        if self.audio_reading is not None and time.monotonic() - self.audio_read_at > 0.8:
+            self.audio_reading = None
+            redraw_audio = True
+        if redraw_audio:
+            self.update_audio_meter()
+            self.draw_audio()
+        elif (self.state.get() == "LIVE AUDIO" and self.audio_state.get() == "WAITING"
+              and self.active_squelch and time.monotonic() - self.audio_started_at > 1.2):
+            self.update_audio_meter()
+        if self.tabs.select() == str(self.flight_tab):
             self.refresh_aircraft()
-        self.window.after(160, self.poll)
+        self.window.after(100, self.poll)
 
     def draw_spectrum(self, _event=None):
         graph = self.chart
@@ -1220,6 +1519,9 @@ class Scanner:
                               fill=p["text"], font=("Segoe UI", 8, "bold"))
 
     def close(self):
+        if self.audio_save_job is not None:
+            self.window.after_cancel(self.audio_save_job)
+            self.save_audio_preferences()
         if self.capture is not None:
             self.closing = True
             self.stop_receiver()

@@ -25,6 +25,8 @@ AM broadcast and shortwave need a dongle and antenna with a usable HF path. Rece
 
 The bottom tuning dock is available on every view: step and type a frequency, change mode, adjust volume, mute, start or stop listening, and jump to the Audio monitor. **Ctrl+Enter** starts listening and **Ctrl+M** toggles mute.
 
+Run `python -m unittest test_radio_desk` for the audio equalizer, response-curve, waterfall color/rendering and rtl_power parsing checks.
+
 ## Optional open-source tools
 
 | Tool | Installation and use |

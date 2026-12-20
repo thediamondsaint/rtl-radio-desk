@@ -132,7 +132,7 @@ def receiver_error(log):
     log.seek(0)
     output = log.read().decode("utf-8", errors="replace")
     if any(term in output for term in ("usb_claim_interface", "Failed to open rtlsdr", "Resource busy")):
-        return "The dongle is busy or unavailable. Stop SDR++ playback and check the USB connection."
+        return "The dongle is busy or unavailable. Stop playback in SDR++ or SDRTrunk and check the USB connection."
     lines = [line.strip() for line in output.splitlines() if line.strip()]
     return lines[-1] if lines else "The receiver stopped without returning data."
 

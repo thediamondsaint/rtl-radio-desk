@@ -25,7 +25,8 @@ import receiver
 import setup_tools
 from audio_monitor import (BAND_CENTERS, CUSTOM_FILTER, FILTERS, FILTER_GAINS, FLOOR_DB, GAIN_LIMIT,
                             band_label, equalizer_response, quantize_gain, resolve_equalizer)
-from band_plan import BANDS, CATEGORIES, CHANNEL_PLANS, Band, band_for_label, bands_for_category
+from band_plan import (BANDS, CATEGORIES, CHANNEL_PLANS, Band, band_for_label, bands_for_category,
+                       resolve_channel)
 
 
 RESULTS = radio_profile.DATA_HOME / "Scans"
@@ -135,6 +136,178 @@ class Signal:
     calls: str = ""
 
 
+@dataclass(frozen=True)
+class ScanChange:
+    kind: str
+    hz: int
+    mode: str
+    above_floor: float | None = None
+    delta_db: float | None = None
+
+
+def diff_scans(previous, current, tolerance_db=3.0, match_hz=12_500):
+    """Compare two scans of the same band: new, gone, stronger and weaker signals."""
+    remaining = set(range(len(previous)))
+    changes = []
+    for signal in current:
+        best = None
+        best_distance = None
+        for index in remaining:
+            old = previous[index]
+            if old.mode != signal.mode:
+                continue
+            distance = abs(old.hz - signal.hz)
+            if distance <= match_hz and (best_distance is None or distance < best_distance):
+                best = index
+                best_distance = distance
+        if best is None:
+            changes.append(ScanChange("new", signal.hz, signal.mode, signal.above_floor))
+            continue
+        remaining.discard(best)
+        old = previous[best]
+        old_level = old.above_floor if old.above_floor is not None else -math.inf
+        new_level = signal.above_floor if signal.above_floor is not None else -math.inf
+        delta = new_level - old_level
+        if delta >= tolerance_db:
+            changes.append(ScanChange("stronger", signal.hz, signal.mode, signal.above_floor, delta))
+        elif delta <= -tolerance_db:
+            changes.append(ScanChange("weaker", signal.hz, signal.mode, signal.above_floor, delta))
+    for index in sorted(remaining):
+        old = previous[index]
+        changes.append(ScanChange("gone", old.hz, old.mode, old.above_floor))
+    return changes
+
+
+def suggest_threshold(powers, floor=4.0, ceiling=30.0):
+    """Suggest a dB threshold from robust spread (median absolute deviation) of spectrum powers."""
+    known = [float(value) for value in powers if isinstance(value, (int, float))
+             and math.isfinite(value)]
+    if len(known) < 8:
+        return floor
+    median = statistics.median(known)
+    mad = statistics.median(abs(value - median) for value in known)
+    spread = 1.4826 * mad
+    suggested = max(floor, min(ceiling, 2.5 * spread))
+    return round(suggested * 2) / 2
+
+
+def identify_frequency(hz, catalog=None, local=None):
+    """Return a short human description for a tuned frequency, or ''."""
+    if not 500_000 <= hz <= 1_766_000_000:
+        return ""
+    if local:
+        for bank, channels in (local.get("banks") or {}).items():
+            if not isinstance(channels, list):
+                continue
+            for row in channels:
+                if not isinstance(row, dict):
+                    continue
+                try:
+                    if abs(int(row.get("hz", -1)) - hz) <= 12_500:
+                        return f"{row.get('name', 'Channel')} · {bank}"
+                except (TypeError, ValueError):
+                    continue
+        for row in local.get("digital") or []:
+            if isinstance(row, (list, tuple)) and len(row) >= 4:
+                try:
+                    if abs(int(row[0]) - hz) <= 12_500:
+                        return f"{row[1]} · {row[2]} ({row[3]})"
+                except (TypeError, ValueError):
+                    continue
+    match = resolve_channel(hz, 5_000)
+    if match:
+        label, name = match
+        return f"{name} · {label}"
+    if catalog and 88_000_000 <= hz <= 108_000_000:
+        stations = [station for station in catalog.get("stations", [])
+                    if isinstance(station, dict) and isinstance(station.get("frequency_hz"), (int, float))]
+        if stations:
+            nearest = min(stations, key=lambda station: abs(station["frequency_hz"] - hz))
+            if abs(nearest["frequency_hz"] - hz) <= 100_000:
+                return f"{nearest.get('call', 'FM station')} · {nearest.get('city', '')}".strip(" ·")
+    band = next((name for name, band in BANDS.items() if band.start <= hz <= band.stop), None)
+    return f"In {band}" if band else ""
+
+
+def recording_path(signal, directory, when=None):
+    """Build a safe millisecond-timestamped WAV path for a recorded signal."""
+    stamp = (when or datetime.now()).strftime("%Y-%m-%d_%H-%M-%S_%f")[:-3]
+    mode = "".join(character for character in signal.mode.upper() if character.isalnum()) or "RX"
+    mhz = f"{signal.hz / 1e6:.6f}".rstrip("0").rstrip(".")
+    return Path(directory) / f"{mhz}MHz_{mode}_{stamp}.wav"
+
+
+def load_bookmark_file(path):
+    """Read a SDR++ bookmark file safely, returning a library dict with valid entries."""
+    try:
+        library = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"bookmarks": {}}
+    if not isinstance(library, dict) or not isinstance(library.get("bookmarks"), dict):
+        return {"bookmarks": {}}
+    valid = {}
+    for name, entry in library["bookmarks"].items():
+        if not isinstance(name, str) or not isinstance(entry, dict):
+            continue
+        frequency = entry.get("frequency")
+        mode = entry.get("mode")
+        if isinstance(frequency, bool) or not isinstance(frequency, (int, float)):
+            continue
+        if not math.isfinite(frequency) or frequency < 0 or frequency > 1_766_000_000:
+            continue
+        if isinstance(mode, bool) or not isinstance(mode, int):
+            continue
+        valid[name] = entry
+    return {**library, "bookmarks": valid}
+
+
+def rename_bookmark(library, old_name, new_name):
+    """Rename one bookmark in a library dict, validating duplicates and empty names."""
+    bookmarks = library.setdefault("bookmarks", {})
+    new_name = (new_name or "").strip()
+    if not new_name:
+        raise ValueError("Enter a bookmark name.")
+    if old_name not in bookmarks:
+        raise KeyError("Select a bookmark to rename.")
+    if new_name != old_name and new_name in bookmarks:
+        raise ValueError("A bookmark with that name already exists.")
+    bookmarks[new_name] = bookmarks.pop(old_name)
+    return library
+
+
+def delete_bookmark(library, name):
+    """Remove one bookmark from a library dict."""
+    bookmarks = library.setdefault("bookmarks", {})
+    if name not in bookmarks:
+        raise KeyError("Select a bookmark to delete.")
+    del bookmarks[name]
+    return library
+
+
+def format_activity_row(row):
+    """Turn a raw Voice activity CSV row into display columns."""
+    if not isinstance(row, (list, tuple)) or len(row) < 4:
+        return None
+    stamp = str(row[0])
+    try:
+        stamp = datetime.fromisoformat(stamp).strftime("%m-%d %H:%M:%S")
+    except ValueError:
+        pass
+    strength = str(row[3]).strip()
+    if strength and not strength.endswith("dB"):
+        strength += " dB"
+    return (stamp, row[1], row[2], strength)
+
+
+def filter_saved_records(records, query):
+    """Filter saved-channel record dicts by case-insensitive tokens across all displayed fields."""
+    tokens = [token.casefold() for token in (query or "").split() if token.strip()]
+    if not tokens:
+        return list(records)
+    return [record for record in records
+            if all(token in record["search"].casefold() for token in tokens)]
+
+
 def nearby_stations(catalog, radius):
     center = catalog["center"]
     stations = []
@@ -148,6 +321,8 @@ def nearby_stations(catalog, radius):
 def rtl_power_arguments(band, interval, single_shot=False):
     args = [str(RTL_POWER), "-f", f"{band.start}:{band.stop}:{band.bin_size}", "-g", "32.8",
             "-w", "hann-poisson", "-c", "35%", "-i", str(interval)]
+    if band.start < 24_000_000:
+        args.append("-D")
     if band.peak:
         args.append("-P")
     if single_shot:
@@ -171,11 +346,12 @@ def parse_power_row(line):
     return low, high, step, powers
 
 
-def rtl_spectrum(band, cancelled):
+def rtl_spectrum(band, cancelled, interval=None):
     if not RTL_POWER.is_file():
         raise FileNotFoundError(f"rtl_power.exe was not found at {RTL_POWER}")
     start, stop = band.start, band.stop
-    interval = max(8 if band.peak else 5, math.ceil((stop - start) / 7_000_000))
+    if interval is None:
+        interval = max(8 if band.peak else 5, math.ceil((stop - start) / 7_000_000))
     args = rtl_power_arguments(band, interval, single_shot=True)
     with subprocess.Popen(
         args, cwd=RTL_POWER.parent, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -282,19 +458,27 @@ def _emit_waterfall(pending, width, start, stop, sweeps, notify):
 def find_signals(frequencies, powers, threshold, band, stations, labels=None):
     found = []
     labels = labels or {}
+    if len(frequencies) > 1:
+        differences = [b - a for a, b in zip(frequencies[:5], frequencies[1:6]) if b > a]
+        spacing = min(differences) if differences else band.bin_size
+    else:
+        spacing = band.bin_size
+    spacing = max(spacing, 1)
     if band.channels is not None:
         calls_by_frequency = {}
         for station in stations:
             calls_by_frequency.setdefault(station["frequency_hz"], []).append(station["call"])
-        width, neighborhood = CHANNEL_WINDOWS.get(band.label, (max(band.bin_size * 2, 5000),
-                                                               max(band.bin_size * 8, 20_000)))
+        base_width, base_neighborhood = CHANNEL_WINDOWS.get(
+            band.label, (max(band.bin_size * 2, 5000), max(band.bin_size * 8, 20_000)))
+        width = max(base_width, spacing * 0.75)
+        neighborhood = max(base_neighborhood, spacing * 4)
+        minimum = 3 if band.label == "FM" and spacing <= 25_000 else 1
         for hz in band.channels:
             left = bisect.bisect_left(frequencies, hz - width)
             right = bisect.bisect_right(frequencies, hz + width)
             near = bisect.bisect_left(frequencies, hz - neighborhood)
             far = bisect.bisect_right(frequencies, hz + neighborhood)
             floor = powers[near:left] + powers[right:far]
-            minimum = 3 if band.label == "FM" else 1
             if right - left < minimum or len(floor) < 3:
                 continue
             channel = powers[left:right]
@@ -305,12 +489,27 @@ def find_signals(frequencies, powers, threshold, band, stations, labels=None):
                 source = labels.get(hz, calls)
                 found.append(Signal(hz, strength, band.mode, source))
     else:
+        label_items = sorted((int(hz), name) for hz, name in labels.items())
+        label_keys = [item[0] for item in label_items]
+        label_tolerance = max(2000, min(15_000, MODES[band.mode][1] * 0.8))
+
+        def label_for(hz):
+            if not label_keys:
+                return ""
+            position = bisect.bisect_left(label_keys, hz)
+            options = [index for index in (position - 1, position) if 0 <= index < len(label_items)]
+            if not options:
+                return ""
+            best = min(options, key=lambda index: abs(label_items[index][0] - hz))
+            frequency, name = label_items[best]
+            return name if abs(frequency - hz) <= label_tolerance else ""
+
         previous = None
         for index, (hz, level) in enumerate(zip(frequencies, powers)):
             nearby = powers[max(0, index - 18):max(0, index - 2)] + powers[index + 3:index + 19]
             strength = level - statistics.median(nearby) if nearby else 0.0
             if strength >= threshold:
-                signal = Signal(hz, strength, band.mode)
+                signal = Signal(hz, strength, band.mode, label_for(hz))
                 if previous and hz - previous < MODES[band.mode][1]:
                     if strength > found[-1].above_floor:
                         found[-1] = signal
@@ -346,15 +545,18 @@ def sdrpp_running():
 def publish_bookmarks():
     if not FREQUENCY_MANAGER.is_file() or sdrpp_running():
         return False
-    library = json.loads(FREQUENCY_MANAGER.read_text(encoding="utf-8-sig"))
-    lists = library["lists"]
+    try:
+        library = json.loads(FREQUENCY_MANAGER.read_text(encoding="utf-8-sig"))
+        lists = library["lists"]
+        if not isinstance(lists, dict):
+            return False
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
     for path in sorted(RESULTS.glob("*-bookmarks.json"), key=lambda item: item.stat().st_mtime):
-        bookmarks = json.loads(path.read_text(encoding="utf-8"))["bookmarks"]
-        if not bookmarks:
-            continue
+        bookmarks = load_bookmark_file(path)["bookmarks"]
         name = "RTL Scanner " + path.name.removesuffix("-bookmarks.json")
         group = lists.setdefault(name, {"bookmarks": {}, "showOnWaterfall": False})
-        group["bookmarks"].update(bookmarks)
+        group["bookmarks"] = dict(bookmarks)
         library["selectedList"] = name
     backup = RESULTS / "SDR++ bookmarks before scanner.json"
     RESULTS.mkdir(exist_ok=True)
@@ -362,18 +564,22 @@ def publish_bookmarks():
         atomic_text(backup, FREQUENCY_MANAGER.read_text(encoding="utf-8-sig"))
     if sdrpp_running():
         return False
-    atomic_text(FREQUENCY_MANAGER, json.dumps(library, indent=4, ensure_ascii=False))
+    try:
+        atomic_text(FREQUENCY_MANAGER, json.dumps(library, indent=4, ensure_ascii=False))
+    except OSError:
+        return False
     return True
 
 
 def save_bookmarks(signals, label):
     RESULTS.mkdir(exist_ok=True)
     bookmark_path = RESULTS / f"{label}-bookmarks.json"
-    library = (json.loads(bookmark_path.read_text(encoding="utf-8"))
-               if bookmark_path.exists() else {"bookmarks": {}})
+    library = load_bookmark_file(bookmark_path) if bookmark_path.exists() else {"bookmarks": {}}
     bookmarks = library["bookmarks"]
     known = {(entry["frequency"], entry["mode"]): name for name, entry in bookmarks.items()}
     for signal in signals:
+        if signal.mode not in MODES:
+            continue
         mode_id, bandwidth = MODES[signal.mode]
         name = f"{signal.hz / 1e6:.6f}".rstrip("0").rstrip(".") + f" MHz {signal.mode}"
         if signal.calls:
@@ -397,8 +603,11 @@ def save_scan(signals, band):
     for signal in signals:
         writer.writerow((signal.hz, f"{signal.above_floor:.1f}", signal.mode, signal.calls))
     atomic_text(csv_path, output.getvalue())
-    save_bookmarks(signals, band.label)
     atomic_text(RESULTS / "latest.csv", output.getvalue())
+    try:
+        save_bookmarks(signals, band.label)
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
     return csv_path
 
 
@@ -530,14 +739,22 @@ class EqSlider(tk.Canvas):
 
     def __init__(self, parent, value, command, height=82):
         super().__init__(parent, width=26, height=height, background=PALETTE["panel"],
-                         highlightthickness=0, cursor="hand2")
+                         highlightthickness=1, highlightbackground=PALETTE["line"],
+                         highlightcolor=PALETTE["accent"], takefocus=1, cursor="hand2")
         self.value = quantize_gain(value)
         self.command = command
         self.bind("<Button-1>", self._press)
         self.bind("<B1-Motion>", self._drag)
         self.bind("<MouseWheel>", self._wheel)
+        self.bind("<Up>", lambda _event: self._nudge(0.5))
+        self.bind("<Down>", lambda _event: self._nudge(-0.5))
+        self.bind("<Home>", lambda _event: self._nudge(-self.value))
         self.bind("<Configure>", lambda _event: self.redraw())
         self.redraw()
+
+    def _nudge(self, delta):
+        self.apply_value(self.value + delta)
+        return "break"
 
     def _press(self, event):
         self._from_y(event.y)
@@ -596,6 +813,7 @@ class Scanner:
         self.capture = None
         self.pending = None
         self.closing = False
+        self.close_job = None
         self.aircraft = []
         self.spectrum = None
         self.signals = []
@@ -619,6 +837,17 @@ class Scanner:
         self.mode = tk.StringVar(value="NFM")
         self.threshold = tk.StringVar(value="7")
         self.frequency = tk.StringVar(value=str(profile.get("initial_frequency") or "98.5"))
+        self.identity_text = tk.StringVar(value="")
+        self.record_button_text = tk.StringVar(value="Record")
+        self.smart_button_text = tk.StringVar(value="Find activity")
+        self.record_requested = False
+        self.recording_path = None
+        self.recording_at = 0.0
+        self.last_recording = None
+        self.saved_query = tk.StringVar(value="")
+        self.saved_entries = {}
+        self.aircraft_table_at = 0.0
+        self.activity_rows = deque(maxlen=120)
         self.listen_mode = tk.StringVar(value="WFM")
         self.devices = receiver.audio_devices()
         realtek = next((name for name in self.devices if "realtek" in name.lower()), "Windows default")
@@ -657,6 +886,8 @@ class Scanner:
         self.sensor_frequency = tk.StringVar(value="433.92")
         self.setup_style()
         self.build()
+        self.frequency.trace_add("write", lambda *_: self.update_frequency_identity())
+        self.update_frequency_identity()
         self.change_band()
         self.restore_last_scan()
         self.show_nearby()
@@ -670,7 +901,7 @@ class Scanner:
         self.window.title("Radio Desk · RTL-SDR")
         self.window.configure(background=p["bg"])
         self.window.geometry("1340x860")
-        self.window.minsize(1120, 780)
+        self.window.minsize(1120, 800)
         self.window.protocol("WM_DELETE_WINDOW", self.close)
         style = ttk.Style(self.window)
         style.theme_use("clam")
@@ -749,6 +980,8 @@ class Scanner:
         body.pack(fill="both", expand=True)
         header = ttk.Frame(body)
         header.pack(fill="x", pady=(0, 7))
+        footer = ttk.Frame(body)
+        footer.pack(side="bottom", fill="x")
         ttk.Label(header, text="Radio Desk", style="Title.TLabel").pack(side="left")
         self.location = ttk.Label(header, text=f'{self.catalog["place"]}  ·  {self.catalog["zip"]}',
                                   style="Muted.TLabel")
@@ -786,16 +1019,23 @@ class Scanner:
         for title, var in (("From MHz", self.start), ("To MHz", self.stop)):
             ttk.Label(self.custom, text=title, style="CardMuted.TLabel").pack(side="left", padx=(0, 5))
             ttk.Entry(self.custom, textvariable=var, width=8).pack(side="left", padx=(0, 8))
+        ttk.Label(self.custom, text="Scan mode", style="CardMuted.TLabel").pack(side="left", padx=(0, 4))
         ttk.Combobox(self.custom, values=tuple(MODES), textvariable=self.mode,
                      state="readonly", width=5).pack(side="left")
         self.band_range = ttk.Label(controls, style="CardMuted.TLabel")
         self.band_range.pack(side="left", padx=12)
         ttk.Button(controls, text="Scan & save", style="Primary.TButton",
                    command=self.start_scan).pack(side="right")
+        ttk.Button(controls, textvariable=self.smart_button_text,
+                   command=self.toggle_smart).pack(side="right", padx=(0, 7))
         ttk.Button(controls, textvariable=self.waterfall_button_text,
                    command=self.toggle_waterfall).pack(side="right", padx=(0, 7))
-        ttk.Entry(controls, textvariable=self.threshold, width=5).pack(side="right", padx=8)
-        ttk.Label(controls, text="Min. dB", style="CardMuted.TLabel").pack(side="right")
+        threshold_box = ttk.Frame(controls, style="Card.TFrame")
+        threshold_box.pack(side="right", padx=8)
+        ttk.Label(threshold_box, text="Min. dB", style="CardMuted.TLabel").pack(side="left")
+        ttk.Entry(threshold_box, textvariable=self.threshold, width=4).pack(side="left", padx=4)
+        ttk.Button(threshold_box, text="Auto", style="Small.TButton",
+                   command=self.auto_threshold).pack(side="left")
         self.band_info = ttk.Label(explore, style="CardMuted.TLabel", wraplength=1200)
         self.band_info.pack(anchor="w", pady=(0, 8))
 
@@ -819,8 +1059,8 @@ class Scanner:
         self.hits_header = ttk.Label(main, text="Scan results", style="Heading.TLabel")
         self.hits_header.pack(anchor="w", pady=(0, 5))
         ttk.Label(side, text="Local channels", style="Heading.TLabel").pack(anchor="w", pady=(0, 5))
-        self.hits = self.table(main, (("Frequency", 100), ("Above floor", 110), ("Mode", 65),
-                                      ("Possible station", 240)), height=4)
+        self.hits = self.table(main, (("Frequency", 92), ("Above floor", 92), ("Mode", 55),
+                                      ("Change", 78), ("Possible station", 220)), height=4)
         self.quick = self.table(side, (("Frequency", 95), ("Channel", 205)), height=4)
         self.quick_source = ttk.Button(side, text="Channel source", command=self.open_source)
         self.quick_source.pack(anchor="w", pady=(7, 0))
@@ -913,19 +1153,30 @@ class Scanner:
         self.sensor_events = {}
 
         savedbar = ttk.Frame(saved, style="Card.TFrame")
-        savedbar.pack(fill="x", pady=(0, 12))
+        savedbar.pack(fill="x", pady=(0, 8))
         ttk.Label(savedbar, text="Bookmarks", style="Heading.TLabel").pack(side="left")
         ttk.Button(savedbar, text="Open SDR++ with bookmarks", command=self.open_sdrpp).pack(side="right")
         ttk.Button(savedbar, text="Open saved files", command=self.open_files).pack(side="right", padx=7)
+        manage = ttk.Frame(saved, style="Card.TFrame")
+        manage.pack(fill="x", pady=(0, 8))
+        ttk.Label(manage, text="Filter", style="CardMuted.TLabel").pack(side="left", padx=(0, 4))
+        ttk.Entry(manage, textvariable=self.saved_query, width=24).pack(side="left", padx=(0, 8))
+        ttk.Button(manage, text="Rename", command=self.rename_saved).pack(side="left", padx=(0, 5))
+        ttk.Button(manage, text="Delete", style="Danger.TButton", command=self.delete_saved).pack(
+            side="left", padx=(0, 5))
+        ttk.Button(manage, text="Export all", command=self.export_bookmarks).pack(side="left", padx=(0, 5))
+        ttk.Button(manage, text="Open recordings", command=self.open_recordings).pack(side="right")
         self.saved = self.table(saved, (("Frequency", 120), ("Mode", 90),
                                         ("Name", 400), ("List", 150)))
+        self.saved_query.trace_add("write", lambda *_: self.show_saved())
 
-        dock = ttk.Frame(body, padding=(14, 7), style="Card.TFrame")
+        dock = ttk.Frame(footer, padding=(14, 7), style="Card.TFrame")
         dock.pack(fill="x", pady=(8, 0))
         top = ttk.Frame(dock, style="Card.TFrame")
         top.pack(fill="x")
         ttk.Label(top, text="LIVE TUNING", style="Eyebrow.TLabel").pack(side="left", padx=(0, 10))
         self.tuning_controls(top, width=10, mode_padx=10, show_monitor=True)
+        ttk.Label(top, textvariable=self.identity_text, style="CardMuted.TLabel").pack(side="left", padx=(10, 0))
         ttk.Label(top, textvariable=self.volume_text, style="Card.TLabel").pack(side="right")
         ttk.Scale(top, from_=0, to=1, variable=self.volume_control, length=128,
                   command=self.change_volume).pack(side="right", padx=(6, 8))
@@ -944,7 +1195,9 @@ class Scanner:
         ttk.Button(bottom, text="Audio monitor",
                    command=lambda: self.tabs.select(self.audio_tab)).pack(side="right", padx=(0, 7))
         ttk.Button(bottom, text="Save favorite", command=self.save_current).pack(side="right", padx=(0, 7))
-        ttk.Label(body, textvariable=self.status, style="Muted.TLabel", wraplength=1200).pack(
+        ttk.Button(bottom, textvariable=self.record_button_text, command=self.toggle_recording).pack(
+            side="right", padx=(0, 7))
+        ttk.Label(footer, textvariable=self.status, style="Muted.TLabel", wraplength=1200).pack(
             fill="x", pady=(6, 0))
 
     def mode_control(self, parent):
@@ -989,6 +1242,8 @@ class Scanner:
                    command=self.stop_receiver).pack(side="right")
         ttk.Button(control, text="Listen", style="Primary.TButton", command=self.start_listen).pack(
             side="right", padx=(0, 7))
+        ttk.Button(control, textvariable=self.record_button_text,
+                   command=self.toggle_recording).pack(side="right", padx=(0, 7))
 
         middle = ttk.Frame(page, style="Card.TFrame")
         middle.pack(fill="both", expand=True)
@@ -1101,11 +1356,14 @@ class Scanner:
     def fill(self, table, records):
         table.delete(*table.get_children())
         self.rows[table] = {}
+        keys = []
         for index, (values, signal) in enumerate(records):
             key = table.insert("", "end", values=values,
                                tags=("alternate",) if index % 2 else ())
+            keys.append(key)
             if signal is not None:
                 self.rows[table][key] = signal
+        return keys
 
     @staticmethod
     def megahertz(hz):
@@ -1144,14 +1402,47 @@ class Scanner:
         self.threshold.set(str(band.threshold))
         channels = self.quick_channels(band.label)
         if band.label == "FM" and not channels:
+            try:
+                radius = self.radius_value()
+            except (ValueError, TypeError):
+                radius = float(self.profile.get("radius", 60) or 60)
             channels = {row["frequency_hz"]: row["call"]
-                        for row in nearby_stations(self.catalog, self.radius_value())[:8]}
+                        for row in nearby_stations(self.catalog, radius)[:8]}
         self.fill(self.quick, [((self.megahertz(hz), name), Signal(hz, None, band.mode, name))
                                for hz, name in channels.items()])
         self.quick_source.state(["!disabled"] if channels else ["disabled"])
         if self.band_info is not None:
             suffix = f"  ·  {len(channels)} shortcut channels" if channels else ""
             self.band_info.configure(text=band.description + suffix)
+
+    def update_frequency_identity(self):
+        try:
+            hz = round(float(self.frequency.get()) * 1e6)
+        except (ValueError, OverflowError, tk.TclError):
+            self.identity_text.set("")
+            return
+        if not 500_000 <= hz <= 1_766_000_000:
+            self.identity_text.set("Out of range (0.5–1766 MHz)")
+            return
+        self.identity_text.set(identify_frequency(hz, self.catalog, self.local))
+
+    def auto_threshold(self):
+        spectrum = self.spectrum if isinstance(self.spectrum, dict) else {}
+        points = spectrum.get("points")
+        values = []
+        if isinstance(points, list):
+            for pair in points:
+                if isinstance(pair, (list, tuple)) and len(pair) >= 2:
+                    value = pair[1]
+                    if (isinstance(value, (int, float)) and not isinstance(value, bool)
+                            and math.isfinite(value)):
+                        values.append(float(value))
+        if len(values) < 8:
+            self.status.set("Run a scan or live waterfall first, then press Auto.")
+            return
+        suggested = suggest_threshold(values)
+        self.threshold.set(f"{suggested:g}")
+        self.status.set(f"Auto threshold {suggested:g} dB from measured noise spread.")
 
     def open_source(self):
         band = BANDS[self.band.get()]
@@ -1166,14 +1457,23 @@ class Scanner:
         dialog = SetupDialog(self.window, self.profile)
         if dialog.result:
             try:
+                old_zip = self.profile.get("zip")
                 self.profile, self.catalog = complete_setup(dialog.result)
                 self.local = public_safety.channel_data(self.profile["zip"])
                 self.priority = None
+                self.profile.pop("priority", None)
+                if old_zip != self.profile.get("zip"):
+                    self.last_fm.clear()
+                try:
+                    radio_profile.write_json(radio_profile.PROFILES, self.profile)
+                except OSError:
+                    pass
                 self.radius.set(str(self.profile["radius"]))
                 self.location.configure(text=f'{self.catalog["place"]}  ·  {self.catalog["zip"]}')
                 self.show_nearby()
                 self.show_watch_bank()
                 self.change_band()
+                self.update_frequency_identity()
                 self.status.set("Setup saved on this computer.")
             except (OSError, ValueError, RuntimeError, KeyError) as error:
                 configure_paths(self.profile)
@@ -1219,29 +1519,126 @@ class Scanner:
         self.fill(self.nearby, records)
         self.draw_radar()
 
-    def show_hits(self, signals):
+    def show_hits(self, signals, changes=None):
         self.signals = signals
         self.hits_header.configure(text=f"Scan results  ·  {len(signals)} detected")
+        change_map = {}
+        for change in changes or ():
+            if change.kind == "new":
+                change_map[(change.hz, change.mode)] = "NEW"
+            elif change.kind == "stronger":
+                change_map[(change.hz, change.mode)] = f"+{change.delta_db:.1f} dB"
+            elif change.kind == "weaker":
+                change_map[(change.hz, change.mode)] = f"-{abs(change.delta_db):.1f} dB"
         self.fill(self.hits, [
             ((self.megahertz(signal.hz), f"+{signal.above_floor:.1f} dB", signal.mode,
-              signal.calls or "—"), signal) for signal in signals
+              change_map.get((signal.hz, signal.mode), ""), signal.calls or "—"), signal)
+            for signal in signals
         ])
 
     def show_saved(self):
         mode_ids = {info[0]: name for name, info in MODES.items()}
-        records = []
+        entries = []
         for path in sorted(RESULTS.glob("*-bookmarks.json")):
-            try:
-                entries = json.loads(path.read_text(encoding="utf-8"))["bookmarks"]
-                for name, data in sorted(entries.items()):
-                    mode = mode_ids.get(data["mode"])
-                    if mode:
-                        signal = Signal(round(data["frequency"]), None, mode, name)
-                        records.append(((self.megahertz(signal.hz), mode, name,
-                                         path.name.removesuffix("-bookmarks.json")), signal))
-            except (OSError, ValueError, KeyError):
-                self.status.set(f"Could not load {path.name}.")
-        self.fill(self.saved, records)
+            library = load_bookmark_file(path)
+            for name, data in sorted(library["bookmarks"].items()):
+                mode = mode_ids.get(data["mode"])
+                if not mode:
+                    continue
+                signal = Signal(round(data["frequency"]), None, mode, name)
+                list_name = path.name.removesuffix("-bookmarks.json")
+                values = (self.megahertz(signal.hz), mode, name, list_name)
+                entries.append({"path": path, "name": name, "values": values,
+                                "search": " ".join((self.megahertz(signal.hz), mode, name, list_name)),
+                                "signal": signal})
+        visible = filter_saved_records(entries, self.saved_query.get())
+        keys = self.fill(self.saved, [(entry["values"], entry["signal"]) for entry in visible])
+        self.saved_entries = dict(zip(keys, visible))
+        if self.saved_query.get().strip():
+            self.status.set(f"Showing {len(visible)} of {len(entries)} saved channels.")
+
+    def selected_saved(self):
+        selection = self.saved.selection()
+        entry = self.saved_entries.get(selection[0]) if selection else None
+        if entry is None:
+            self.status.set("Select a saved channel first.")
+        return entry
+
+    def persist_bookmark_file(self, path, library):
+        atomic_text(path, json.dumps(library, indent=4, ensure_ascii=False))
+        try:
+            publish_bookmarks()
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            pass
+
+    def rename_saved(self):
+        entry = self.selected_saved()
+        if entry is None:
+            return
+        new_name = simpledialog.askstring("Rename bookmark", "New bookmark name:",
+                                         initialvalue=entry["name"], parent=self.window)
+        if new_name is None:
+            return
+        library = load_bookmark_file(entry["path"])
+        try:
+            rename_bookmark(library, entry["name"], new_name)
+            self.persist_bookmark_file(entry["path"], library)
+        except (OSError, ValueError, KeyError) as error:
+            self.status.set(str(error))
+            return
+        self.show_saved()
+        self.status.set(f"Renamed bookmark to {new_name.strip()}.")
+
+    def delete_saved(self):
+        entry = self.selected_saved()
+        if entry is None:
+            return
+        if not messagebox.askyesno("Delete bookmark", f"Delete '{entry['name']}'?",
+                                   parent=self.window):
+            return
+        library = load_bookmark_file(entry["path"])
+        try:
+            delete_bookmark(library, entry["name"])
+            self.persist_bookmark_file(entry["path"], library)
+        except (OSError, ValueError, KeyError) as error:
+            self.status.set(str(error))
+            return
+        self.show_saved()
+        self.status.set(f"Deleted bookmark '{entry['name']}'.")
+
+    def export_bookmarks(self):
+        combined = {}
+        for path in sorted(RESULTS.glob("*-bookmarks.json")):
+            label = path.name.removesuffix("-bookmarks.json")
+            for name, data in load_bookmark_file(path)["bookmarks"].items():
+                unique = name
+                suffix = 2
+                while unique in combined and combined[unique] != data:
+                    unique = f"{name} ({label} {suffix})"
+                    suffix += 1
+                combined[unique] = data
+        if not combined:
+            self.status.set("No bookmarks to export.")
+            return
+        path = filedialog.asksaveasfilename(
+            parent=self.window, title="Export bookmarks", defaultextension=".json",
+            initialfile="Radio Desk bookmarks.json", filetypes=[("SDR++ bookmarks", "*.json")])
+        if not path:
+            return
+        try:
+            atomic_text(Path(path), json.dumps({"bookmarks": combined}, indent=4, ensure_ascii=False))
+        except OSError as error:
+            self.status.set(f"Could not export bookmarks. {error}")
+            return
+        self.status.set(f"Exported {len(combined)} bookmarks to {Path(path).name}.")
+
+    def open_recordings(self):
+        directory = RESULTS / "Recordings"
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            os.startfile(directory)
+        except OSError as error:
+            self.status.set(f"Could not open recordings. {error}")
 
     @staticmethod
     def read_scan(path):
@@ -1255,19 +1652,37 @@ class Scanner:
             latest = RESULTS / "latest.csv"
             if latest.exists():
                 self.show_hits(self.read_scan(latest))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            self.status.set("A previous scan could not be loaded. Run a new scan.")
+        try:
             fm = sorted(RESULTS.glob("FM *.csv"))
             if fm:
                 self.last_fm = {row.hz: row.above_floor for row in self.read_scan(fm[-1])}
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        try:
             path = RESULTS / "latest-spectrum.json"
             if path.exists():
-                self.apply_spectrum(json.loads(path.read_text(encoding="utf-8")))
-                label = self.spectrum.get("label")
-                name = band_for_label(label)
-                if name and BANDS[name].label != "Custom" and name != self.band.get():
-                    self.band.set(name)
+                spectrum = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(spectrum, dict):
+                    raise ValueError("Spectrum file is not an object.")
+                self.apply_spectrum(spectrum)
+                label = spectrum.get("label")
+                if label == "Custom":
+                    if all(isinstance(spectrum.get(key), (int, float)) for key in ("start", "stop")):
+                        self.start.set(self.megahertz(spectrum["start"]))
+                        self.stop.set(self.megahertz(spectrum["stop"]))
+                    if spectrum.get("mode") in MODES:
+                        self.mode.set(spectrum["mode"])
+                    self.band.set("Custom range")
                     self.change_band()
-        except (OSError, ValueError, KeyError):
-            self.status.set("A previous scan could not be loaded. Run a new scan.")
+                else:
+                    name = band_for_label(label)
+                    if name and BANDS[name].label != "Custom" and name != self.band.get():
+                        self.band.set(name)
+                        self.change_band()
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            self.status.set("A previous spectrum could not be loaded.")
 
     def select_channel(self, event):
         table = event.widget
@@ -1418,7 +1833,7 @@ class Scanner:
     def test_output_worker(self, device, level):
         try:
             receiver.test_speaker(device, level)
-        except (OSError, RuntimeError) as error:
+        except Exception as error:
             self.events.put(("speaker_test", f"Speaker test failed. {error}"))
         else:
             self.events.put(("speaker_test", "Test tone sent to the selected speaker."))
@@ -1448,6 +1863,7 @@ class Scanner:
             self.capture.stop()
             self.status.set("Switching receiver activity…")
             self.sync_waterfall_button()
+            self.sync_smart_button()
             return
         self.capture = receiver.Capture()
         self.state.set(label)
@@ -1456,7 +1872,7 @@ class Scanner:
         self.active_squelch = 0
         self.audio_started_at = time.monotonic()
         if label == "LIVE AUDIO":
-            self.active_signal, _, self.active_squelch, _ = args
+            self.active_signal, _, self.active_squelch = args[:3]
             self.audio_channel.set(f"{self.megahertz(self.active_signal.hz)} MHz  ·  {self.active_signal.mode}")
             selected = self.squelch.get()
             actual = str(self.active_squelch) if self.active_squelch else "off"
@@ -1466,21 +1882,26 @@ class Scanner:
         elif label == "VOICE SCAN":
             self.audio_channel.set("Voice scan")
             self.squelch_detail.set("Voice scan uses the bank's RF threshold.")
+        elif label == "SMART SCAN":
+            self.audio_channel.set("Smart hunt")
+            self.squelch_detail.set("Smart hunt automatically seeks active traffic.")
         else:
             self.audio_channel.set("Receiver ready")
         self.update_audio_meter()
         self.draw_audio()
         self.sync_waterfall_button()
+        self.sync_smart_button()
         threading.Thread(target=self.worker, args=(self.capture, work, args), daemon=True).start()
 
     def worker(self, capture, work, args):
         error = ""
         try:
             work(capture, *args)
-        except (OSError, ValueError, RuntimeError, KeyError, subprocess.SubprocessError) as exc:
+        except Exception as exc:  # always post done so the UI can never wedge
             if not capture.cancelled.is_set():
-                error = str(exc)
-        self.events.put(("done", error))
+                error = str(exc) or type(exc).__name__
+        finally:
+            self.events.put(("done", error))
 
     def scan_band(self):
         band = BANDS[self.band.get()]
@@ -1506,8 +1927,9 @@ class Scanner:
         self.submit("SCANNING", self.scan, band, threshold, stations, self.quick_channels(band.label))
 
     def waterfall_active(self):
-        return self.state.get() == "WATERFALL" or (
-            self.pending is not None and self.pending[0] == "WATERFALL")
+        if self.pending is not None:
+            return self.pending[0] == "WATERFALL"
+        return self.state.get() == "WATERFALL"
 
     def sync_waterfall_button(self):
         self.waterfall_button_text.set("Stop live" if self.waterfall_active() else "Live waterfall")
@@ -1518,6 +1940,93 @@ class Scanner:
         else:
             self.start_waterfall()
 
+    def smart_active(self):
+        if self.pending is not None:
+            return self.pending[0] == "SMART SCAN"
+        return self.state.get() == "SMART SCAN"
+
+    def sync_smart_button(self):
+        self.smart_button_text.set("Stop hunt" if self.smart_active() else "Find activity")
+
+    def toggle_smart(self):
+        if self.smart_active():
+            self.stop_receiver()
+        else:
+            self.start_smart_scan()
+
+    def start_smart_scan(self):
+        try:
+            band, threshold, stations = self.scan_band()
+            output = self.devices[self.output.get()]
+            gain = None if self.rf_gain.get() == "Auto" else float(self.rf_gain.get())
+        except (ValueError, OverflowError, KeyError) as error:
+            self.status.set(f"Check the scan settings. {error}")
+            return
+        self.rf_view.clear()
+        self.status.set(f"Smart hunt on {self.megahertz(band.start)}–{self.megahertz(band.stop)} MHz · "
+                        "sweeping, ranking new activity and tuning in automatically")
+        self.submit("SMART SCAN", self.smart_hunt, band, threshold, stations, output, gain,
+                    self.quick_channels(band.label))
+
+    def smart_hunt(self, capture, band, threshold, stations, output, gain, labels):
+        previous = {}
+        tried = {}
+        sweeps = 0
+        failures = 0
+        executable = RTL_POWER.with_name("rtl_fm.exe")
+        while not capture.cancelled.is_set():
+            try:
+                frequencies, powers = rtl_spectrum(band, capture.cancelled, interval=1)
+            except Exception as error:
+                if capture.cancelled.is_set():
+                    break
+                failures += 1
+                if failures >= 3:
+                    raise
+                self.events.put(("status", f"Smart hunt · sweep failed ({failures}/3): {error}"))
+                capture.cancelled.wait(0.5)
+                continue
+            failures = 0
+            if capture.cancelled.is_set():
+                break
+            sweeps += 1
+            signals = find_signals(frequencies, powers, threshold, band, stations, labels)
+            spacing = max(1, len(frequencies) // 1000)
+            skyline = [[frequencies[index], round(max(powers[index:index + spacing]), 2)]
+                       for index in range(0, len(frequencies), spacing)]
+            self.events.put(("smart_sweep", band, threshold, skyline, signals, sweeps))
+            now = time.monotonic()
+            candidates = []
+            for signal in signals:
+                key = round(signal.hz / 12_500)
+                prior = previous.get(key)
+                changed = prior is None or abs((signal.above_floor or 0) - prior) >= 4
+                previous[key] = signal.above_floor or 0
+                if now - tried.get(key, -999) < 25:
+                    continue
+                candidates.append((0 if changed else 1, -signal.above_floor, key, signal, changed))
+            if not candidates:
+                capture.cancelled.wait(0.5)
+                continue
+            candidates.sort(key=lambda item: (item[0], item[1]))
+            _, _, key, candidate, changed = candidates[0]
+            tried[key] = time.monotonic()
+            self.events.put(("smart_listen", candidate, changed, sweeps))
+            readings = []
+
+            def notify(reading):
+                readings.append(reading)
+                self.events.put(("level", reading))
+
+            receiver.listen(executable, candidate.hz, band.mode, output, capture,
+                            self.effective_volume, notify, squelch=0, quiet_timeout=1.5,
+                            gain=gain, equalizer=lambda: self.equalizer_setting(),
+                            max_duration=12 if changed else 7)
+            if capture.cancelled.is_set():
+                break
+            heard = any(reading.peak_db > FLOOR_DB + 12 for reading in readings)
+            self.events.put(("smart_result", candidate, changed, heard, sweeps))
+
     def start_waterfall(self):
         try:
             band, threshold, stations = self.scan_band()
@@ -1526,7 +2035,7 @@ class Scanner:
             return
         self.rf_view.clear()
         self.status.set(f"Live waterfall on {self.megahertz(band.start)}–{self.megahertz(band.stop)} MHz · "
-                        "streaming a sweep every second")
+                        "streaming live sweeps")
         self.submit("WATERFALL", self.water_stream, band, threshold, stations,
                     self.quick_channels(band.label))
 
@@ -1545,33 +2054,57 @@ class Scanner:
                 for value in powers]
 
     def apply_spectrum(self, spectrum, append=False):
-        self.spectrum = spectrum
-        if spectrum.get("points"):
-            powers = [value for _, value in spectrum["points"]]
-            if append:
-                self.rf_view.add_row(self.rf_waterfall_row(powers))
-            else:
-                self.rf_view.set_row(self.rf_waterfall_row(powers))
+        if not isinstance(spectrum, dict):
+            return
+        start, stop = spectrum.get("start"), spectrum.get("stop")
+        points = spectrum.get("points")
+        if not isinstance(start, (int, float)) or not isinstance(stop, (int, float)) or stop <= start:
+            self.draw_spectrum()
+            return
+        if isinstance(points, list):
+            clean = []
+            for pair in points:
+                if (isinstance(pair, (list, tuple)) and len(pair) >= 2
+                        and isinstance(pair[0], (int, float)) and isinstance(pair[1], (int, float))
+                        and math.isfinite(pair[1])):
+                    clean.append([pair[0], pair[1]])
+            spectrum = {**spectrum, "points": clean}
+            self.spectrum = spectrum
+            if clean:
+                powers = [value for _, value in clean]
+                if append:
+                    self.rf_view.add_row(self.rf_waterfall_row(powers))
+                else:
+                    self.rf_view.set_row(self.rf_waterfall_row(powers))
         self.draw_spectrum()
 
     def scan(self, capture, band, threshold, stations, labels):
+        previous = []
+        try:
+            earlier = sorted(RESULTS.glob(f"{band.label} *.csv"), key=lambda item: item.stat().st_mtime)
+            if earlier:
+                previous = self.read_scan(earlier[-1])
+        except (OSError, ValueError, KeyError, TypeError):
+            previous = []
         frequencies, powers = rtl_spectrum(band, capture.cancelled)
         signals = find_signals(frequencies, powers, threshold, band, stations, labels)
         if capture.cancelled.is_set():
             return
+        changes = diff_scans(previous, signals) if previous else []
         path = save_scan(signals, band)
         spacing = max(1, len(frequencies) // 1000)
         skyline = []
         for index in range(0, len(frequencies), spacing):
             values = powers[index:index + spacing]
             skyline.append([frequencies[index], round(max(values), 2)])
-        spectrum = {"start": band.start, "stop": band.stop, "points": skyline, "label": band.label}
+        spectrum = {"start": band.start, "stop": band.stop, "points": skyline,
+                    "label": band.label, "mode": band.mode}
         atomic_text(RESULTS / "latest-spectrum.json", json.dumps(spectrum))
         try:
             synced = publish_bookmarks() if signals else False
         except (OSError, ValueError, KeyError, subprocess.SubprocessError):
             synced = False
-        self.events.put(("scan", signals, spectrum, path, synced))
+        self.events.put(("scan", signals, spectrum, path, synced, changes))
 
     def start_listen(self, show_monitor=False, *, signal=None):
         try:
@@ -1580,21 +2113,75 @@ class Scanner:
             squelch = self.squelch_for(signal)
             gain = None if self.rf_gain.get() == "Auto" else float(self.rf_gain.get())
         except (ValueError, OverflowError, KeyError) as error:
+            self.record_requested = False
+            self.record_button_text.set("Record")
             self.status.set(str(error))
             return
         if show_monitor:
             self.tabs.select(self.audio_tab)
         self.status.set(f"Listening on {self.megahertz(signal.hz)} MHz {signal.mode} · {self.output.get()}")
-        self.submit("LIVE AUDIO", self.play_audio, signal, output, squelch, gain)
+        self.submit("LIVE AUDIO", self.play_audio, signal, output, squelch, gain,
+                    bool(self.record_requested))
 
-    def play_audio(self, capture, signal, output, squelch, gain):
-        receiver.listen(RTL_POWER.with_name("rtl_fm.exe"), signal.hz, signal.mode,
-                        output, capture, self.effective_volume,
-                        lambda reading: self.events.put(("level", reading)),
-                        squelch=squelch, gain=gain, equalizer=lambda: self.equalizer_setting())
+    def play_audio(self, capture, signal, output, squelch, gain, record=False):
+        recorder = None
+        if record:
+            try:
+                rate = 32_000 if signal.mode == "WFM" else 24_000
+                path = recording_path(signal, RESULTS / "Recordings")
+                recorder = receiver.AudioRecorder(path, rate)
+                self.events.put(("recording_started", str(path)))
+            except OSError as error:
+                self.events.put(("recording_saved", "", 0.0, str(error)))
+                recorder = None
+        try:
+            receiver.listen(RTL_POWER.with_name("rtl_fm.exe"), signal.hz, signal.mode,
+                            output, capture, self.effective_volume,
+                            lambda reading: self.events.put(("level", reading)),
+                            squelch=squelch, gain=gain, equalizer=lambda: self.equalizer_setting(),
+                            recorder=recorder)
+        finally:
+            if recorder is not None:
+                recorder.close()
+                duration = recorder.duration
+                if duration <= 0 and not recorder.error:
+                    try:
+                        recorder.path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    self.events.put(("recording_saved", "", 0.0, "No audio was recorded."))
+                else:
+                    self.events.put(("recording_saved", str(recorder.path), duration, recorder.error))
+
+    def toggle_recording(self):
+        if self.record_requested or self.recording_path is not None:
+            self.record_requested = False
+            self.record_button_text.set("Record")
+            if self.pending is not None:
+                label, work, args = self.pending
+                if label == "LIVE AUDIO" and len(args) >= 5:
+                    updated = list(args)
+                    updated[4] = False
+                    self.pending = (label, work, tuple(updated))
+                self.status.set("Recording stopped." if self.recording_path else "Recording cancelled.")
+                return
+            if self.state.get() == "LIVE AUDIO" and self.active_signal is not None:
+                self.start_listen(signal=self.active_signal)
+            else:
+                self.status.set("Recording stopped." if self.recording_path else "Recording cancelled.")
+            return
+        self.record_requested = True
+        self.record_button_text.set("Stop rec")
+        if self.state.get() == "LIVE AUDIO" and self.active_signal is not None:
+            self.start_listen(signal=self.active_signal)
+        else:
+            self.start_listen()
 
     def start_aircraft(self):
         self.aircraft = []
+        self.aircraft_table_at = 0.0
+        for item in self.flight_table.get_children():
+            self.flight_table.delete(item)
         self.plane_count.set("Listening for aircraft frames…")
         self.status.set("Receiving 1090 MHz aircraft broadcasts from your antenna.")
         self.submit("AIRCRAFT RX", self.track_aircraft, float(self.air_gain.get()))
@@ -1707,23 +2294,40 @@ class Scanner:
         path = RESULTS / "Voice activity.csv"
         if not path.is_file():
             return
-        with path.open(encoding="utf-8", newline="") as f:
-            rows = list(csv.reader(f))[1:][-120:]
-        self.fill(self.watch_log, [(row, None) for row in reversed(rows)])
+        try:
+            with path.open(encoding="utf-8", errors="replace", newline="") as f:
+                rows = [row for row in csv.reader(f)][1:]
+        except (OSError, csv.Error):
+            return
+        self.activity_rows = deque((row for row in rows if len(row) >= 4), maxlen=120)
+        self.display_activity()
+
+    def display_activity(self):
+        records = []
+        for row in reversed(self.activity_rows):
+            display = format_activity_row(row)
+            if display:
+                records.append((display, None))
+        self.fill(self.watch_log, records)
 
     def log_activity(self, channel, strength):
         self.watch_now.set(f"Active · {channel.name} · {self.megahertz(channel.hz)} MHz")
         self.audio_channel.set(f"{self.megahertz(channel.hz)} MHz  ·  {channel.mode}")
         RESULTS.mkdir(parents=True, exist_ok=True)
         path = RESULTS / "Voice activity.csv"
-        needs_header = not path.exists()
-        with path.open("a", encoding="utf-8", newline="") as f:
-            writer = csv.writer(f)
-            if needs_header:
-                writer.writerow(("local_time", "frequency_mhz", "channel", "above_floor_db"))
-            writer.writerow((datetime.now().astimezone().isoformat(timespec="seconds"),
-                             self.megahertz(channel.hz), channel.name, f"+{strength:.1f}"))
-        self.show_activity()
+        row = (datetime.now().astimezone().isoformat(timespec="seconds"),
+               self.megahertz(channel.hz), channel.name, f"+{strength:.1f}")
+        self.activity_rows.append(row)
+        try:
+            needs_header = not path.exists() or path.stat().st_size == 0
+            with path.open("a", encoding="utf-8", newline="") as f:
+                writer = csv.writer(f)
+                if needs_header:
+                    writer.writerow(("local_time", "frequency_mhz", "channel", "above_floor_db"))
+                writer.writerow(row)
+        except OSError as error:
+            self.status.set(f"Could not write the activity log. {error}")
+        self.display_activity()
 
     def open_decoder(self):
         launchers = list(public_safety.TRUNK_ROOT.glob("v*/sdr-trunk-windows-x86_64-*/bin/sdr-trunk.bat"))
@@ -1737,10 +2341,15 @@ class Scanner:
         self.events.put(("status", "SDRTrunk launched. In Playlist Editor, start a clear digital channel."))
 
     def start_sensors(self):
+        try:
+            frequency = float(self.sensor_frequency.get())
+        except ValueError:
+            self.status.set("Choose a sensor frequency from the list.")
+            return
         self.sensor_events.clear()
         self.fill(self.sensor_list, [])
-        self.status.set(f"Listening for environmental sensors on {self.sensor_frequency.get()} MHz.")
-        self.submit("SENSOR RX", self.sensors, float(self.sensor_frequency.get()))
+        self.status.set(f"Listening for environmental sensors on {frequency:g} MHz.")
+        self.submit("SENSOR RX", self.sensors, frequency)
 
     def sensors(self, capture, frequency):
         root = radio_profile.DATA_HOME / "rtl_433"
@@ -1764,9 +2373,13 @@ class Scanner:
 
     def stop_receiver(self):
         self.pending = None
+        self.record_requested = False
+        self.record_button_text.set("Record")
         if self.capture is not None:
             self.capture.stop()
             self.status.set("Stopping receiver…")
+            self.sync_waterfall_button()
+            self.sync_smart_button()
 
     @staticmethod
     def meter_percent(db):
@@ -1776,20 +2389,21 @@ class Scanner:
         reading = self.audio_reading
         if reading is None:
             active = self.state.get()
+            labels = {
+                "VOICE SCAN": ("SCANNING", "Checking the voice bank"),
+                "WATERFALL": ("WATERFALL", "Streaming live RF sweeps"),
+                "SCANNING": ("SCANNING", "Sweeping the band"),
+                "AIRCRAFT RX": ("ADS-B", "Listening at 1090 MHz"),
+                "SENSOR RX": ("SENSORS", "Listening for telemetry"),
+                "SMART SCAN": ("HUNTING", "Seeking active signals"),
+                "DIGITAL DECODER": ("HANDOFF", "Launching SDRTrunk"),
+            }
             if active == "LIVE AUDIO" and self.active_squelch and time.monotonic() - self.audio_started_at > 1.2:
                 badge, summary = "SQUELCH CLOSED", "Waiting for a stronger signal"
             elif active == "LIVE AUDIO":
                 badge, summary = "WAITING", "Waiting for audio"
-            elif active == "VOICE SCAN":
-                badge, summary = "SCANNING", "Checking the voice bank"
-            elif active == "WATERFALL":
-                badge, summary = "WATERFALL", "Streaming live RF sweeps"
-            elif active == "SCANNING":
-                badge, summary = "SCANNING", "Sweeping the band"
-            elif active == "AIRCRAFT RX":
-                badge, summary = "ADS-B", "Listening at 1090 MHz"
-            elif active == "SENSOR RX":
-                badge, summary = "SENSORS", "Listening for telemetry"
+            elif active in labels:
+                badge, summary = labels[active]
             else:
                 badge, summary = "IDLE", "Audio stopped"
             self.input_level.set(0)
@@ -1815,6 +2429,9 @@ class Scanner:
                 summary = f"Output {output:.0f} dBFS"
                 if reading.peak_db > -0.15:
                     summary += " · input clipping"
+        if self.recording_path:
+            elapsed = max(0.0, time.monotonic() - self.recording_at)
+            summary = f"REC {int(elapsed) // 60:02d}:{int(elapsed) % 60:02d} · {summary}"
         self.audio_state.set(badge)
         self.audio_summary.set(summary)
 
@@ -1859,92 +2476,191 @@ class Scanner:
 
     def poll(self):
         redraw_audio = False
-        while True:
-            try:
-                message = self.events.get_nowait()
-            except queue.Empty:
-                break
-            if message[0] == "done":
-                ended = self.state.get()
-                stopped = self.capture.cancelled.is_set()
-                self.capture = None
-                self.state.set("READY")
-                self.active_signal = None
-                self.active_squelch = 0
+        handled = 0
+        try:
+            while handled < 200:
+                try:
+                    message = self.events.get_nowait()
+                except queue.Empty:
+                    break
+                handled += 1
+                try:
+                    if self.handle_event(message):
+                        redraw_audio = True
+                except Exception as error:  # one bad event must not freeze the UI
+                    self.status.set(f"UI error: {error}")
+            if self.audio_reading is not None and time.monotonic() - self.audio_read_at > 0.8:
                 self.audio_reading = None
-                self.audio_channel.set("Receiver ready")
-                self.sync_waterfall_button()
                 redraw_audio = True
-                if message[1]:
-                    self.status.set(message[1])
-                elif stopped:
-                    self.status.set("Live waterfall stopped." if ended == "WATERFALL" else "Receiver stopped.")
-                if self.closing:
-                    self.window.destroy()
-                    return
-                if self.pending is not None:
-                    label, work, args = self.pending
-                    self.pending = None
-                    self.status.set({"LIVE AUDIO": "Starting audio on the selected output…",
-                                     "SCANNING": "Scanning the selected band…",
-                                     "WATERFALL": "Switching to live waterfall…",
-                                     "AIRCRAFT RX": "Listening for aircraft frames…"}.get(label, "Switching receiver…"))
-                    self.submit(label, work, *args)
-            elif message[0] == "level":
-                self.audio_reading = message[1]
-                now = time.monotonic()
-                self.audio_read_at = now
-                if now - self.audio_waterfall_at >= 0.20:
-                    self.audio_waterfall_at = now
-                    self.push_audio_waterfall(self.audio_reading)
-                redraw_audio = True
-            elif message[0] == "waterfall":
-                _, band, threshold, frequencies, powers, sweeps, signals = message
-                if sweeps % 2 == 1:
-                    self.show_hits(signals)
-                else:
-                    self.signals = signals
-                self.apply_spectrum({
-                    "start": band.start, "stop": band.stop, "label": band.label,
-                    "points": [[round(hz), round(power, 2)] for hz, power in zip(frequencies, powers)],
-                }, append=True)
-                self.status.set(f"Live waterfall · sweep {sweeps} · {len(signals)} signals above "
-                                f"+{threshold:g} dB")
-            elif message[0] == "speaker_test":
-                self.test_button.state(["!disabled"])
-                self.status.set(message[1])
-            elif message[0] == "aircraft":
-                self.aircraft = message[1]
-            elif message[0] == "watch":
-                self.log_activity(message[1], message[2])
-            elif message[0] == "sensor":
-                self.show_sensor(message[1])
-            elif message[0] == "status":
-                self.status.set(message[1])
-            elif message[0] == "scan":
-                _, signals, self.spectrum, path, synced = message
-                self.show_hits(signals)
-                self.apply_spectrum(self.spectrum)
-                if self.spectrum["label"] == "FM":
-                    self.last_fm = {row.hz: row.above_floor for row in signals}
-                    self.show_nearby()
-                self.show_saved()
-                remark = ("SDR++ bookmarks synced." if synced else
-                          "CSV and SDR++ bookmarks saved." if signals else
-                          "Try a lower threshold or check antenna coverage.")
-                self.status.set(f"{len(signals)} signals · {path.name} · {remark}")
-        if self.audio_reading is not None and time.monotonic() - self.audio_read_at > 0.8:
+            if redraw_audio:
+                self.update_audio_meter()
+                self.draw_audio()
+            elif (self.state.get() == "LIVE AUDIO" and self.audio_state.get() == "WAITING"
+                  and self.active_squelch and time.monotonic() - self.audio_started_at > 1.2):
+                self.update_audio_meter()
+            elif self.recording_path:
+                self.update_audio_meter()
+            if self.tabs.select() == str(self.flight_tab):
+                self.refresh_aircraft()
+        except Exception as error:
+            try:
+                self.status.set(f"UI error: {error}")
+            except tk.TclError:
+                pass
+        finally:
+            if not self.closing:
+                try:
+                    self.window.after(100, self.poll)
+                except tk.TclError:
+                    pass
+
+    def handle_event(self, message):
+        redraw_audio = False
+        kind = message[0]
+        if kind == "done":
+            ended = self.state.get()
+            capture = self.capture
+            stopped = capture.cancelled.is_set() if capture is not None else False
+            self.capture = None
+            self.state.set("READY")
+            self.active_signal = None
+            self.active_squelch = 0
             self.audio_reading = None
+            self.audio_channel.set("Receiver ready")
+            self.record_requested = False
+            self.record_button_text.set("Record")
+            self.recording_path = None
+            if ended == "VOICE SCAN":
+                self.watch_now.set("Ready to scan")
+            if ended == "AIRCRAFT RX":
+                self.plane_count.set("Waiting for receiver")
+            self.sync_waterfall_button()
+            self.sync_smart_button()
             redraw_audio = True
-        if redraw_audio:
-            self.update_audio_meter()
-            self.draw_audio()
-        elif (self.state.get() == "LIVE AUDIO" and self.audio_state.get() == "WAITING"
-              and self.active_squelch and time.monotonic() - self.audio_started_at > 1.2):
-            self.update_audio_meter()
-        if self.tabs.select() == str(self.flight_tab):
-            self.refresh_aircraft()
-        self.window.after(100, self.poll)
+            recent = self.last_recording
+            if message[1]:
+                self.status.set(message[1])
+            elif stopped:
+                if recent and recent[0] and not recent[2] and time.monotonic() - recent[3] < 5:
+                    self.status.set(f"Recording saved · {recent[0].name} · {recent[1]:.1f} s")
+                elif ended == "WATERFALL":
+                    self.status.set("Live waterfall stopped.")
+                elif ended == "SMART SCAN":
+                    self.status.set("Smart hunt stopped.")
+                else:
+                    self.status.set("Receiver stopped.")
+            if self.closing:
+                if self.close_job is not None:
+                    try:
+                        self.window.after_cancel(self.close_job)
+                    except tk.TclError:
+                        pass
+                    self.close_job = None
+                self.window.destroy()
+                return redraw_audio
+            if self.pending is not None:
+                label, work, args = self.pending
+                self.pending = None
+                self.status.set({"LIVE AUDIO": "Starting audio on the selected output…",
+                                 "SCANNING": "Scanning the selected band…",
+                                 "WATERFALL": "Switching to live waterfall…",
+                                 "SMART SCAN": "Starting smart hunt…",
+                                 "AIRCRAFT RX": "Listening for aircraft frames…"}.get(label, "Switching receiver…"))
+                self.submit(label, work, *args)
+        elif kind == "level":
+            self.audio_reading = message[1]
+            now = time.monotonic()
+            self.audio_read_at = now
+            if now - self.audio_waterfall_at >= 0.20:
+                self.audio_waterfall_at = now
+                self.push_audio_waterfall(self.audio_reading)
+            redraw_audio = True
+        elif kind == "waterfall":
+            _, band, threshold, frequencies, powers, sweeps, signals = message
+            if sweeps % 2 == 1:
+                self.show_hits(signals)
+            else:
+                self.signals = signals
+            self.apply_spectrum({
+                "start": band.start, "stop": band.stop, "label": band.label, "mode": band.mode,
+                "points": [[round(hz), round(power, 2)] for hz, power in zip(frequencies, powers)],
+            }, append=True)
+            self.status.set(f"Live waterfall · sweep {sweeps} · {len(signals)} signals above "
+                            f"+{threshold:g} dB")
+        elif kind == "smart_sweep":
+            _, band, threshold, skyline, signals, sweeps = message
+            self.show_hits(signals)
+            self.apply_spectrum({"start": band.start, "stop": band.stop, "label": band.label,
+                                 "mode": band.mode, "points": skyline}, append=True)
+            self.status.set(f"Smart hunt · sweep {sweeps} · {len(signals)} signals above "
+                            f"+{threshold:g} dB · ranking activity")
+        elif kind == "smart_listen":
+            _, candidate, changed, _sweeps = message
+            self.active_signal = candidate
+            self.audio_channel.set(f"Smart hunt · {self.megahertz(candidate.hz)} MHz · {candidate.mode}")
+            self.status.set(f"Smart hunt · tuning {self.megahertz(candidate.hz)} MHz "
+                            f"(+{candidate.above_floor:.1f} dB{' · new activity' if changed else ''})…")
+            self.audio_waterfall_at = 0.0
+            self.audio_view.clear()
+            redraw_audio = True
+        elif kind == "smart_result":
+            _, candidate, _changed, heard, _sweeps = message
+            self.active_signal = None
+            self.audio_channel.set("Smart hunt")
+            if heard:
+                self.status.set(f"Smart hunt · heard activity on {self.megahertz(candidate.hz)} MHz "
+                                "— continuing search")
+            else:
+                self.status.set(f"Smart hunt · {self.megahertz(candidate.hz)} MHz was quiet "
+                                "— continuing search")
+            redraw_audio = True
+        elif kind == "recording_started":
+            self.recording_path = message[1]
+            self.recording_at = time.monotonic()
+            self.record_requested = True
+            self.record_button_text.set("Stop rec")
+            self.status.set(f"Recording · {Path(self.recording_path).name}")
+            redraw_audio = True
+        elif kind == "recording_saved":
+            _, path, duration, error = message
+            self.recording_path = None
+            path_obj = Path(path) if path else None
+            self.last_recording = (path_obj, duration, error, time.monotonic())
+            if error:
+                self.status.set(f"Recording failed. {error}")
+            elif path_obj:
+                self.status.set(f"Recording saved · {path_obj.name} · {duration:.1f} s")
+            if not self.record_requested:
+                self.record_button_text.set("Record")
+            redraw_audio = True
+        elif kind == "speaker_test":
+            self.test_button.state(["!disabled"])
+            self.status.set(message[1])
+        elif kind == "aircraft":
+            self.aircraft = message[1]
+        elif kind == "watch":
+            self.log_activity(message[1], message[2])
+        elif kind == "sensor":
+            self.show_sensor(message[1])
+        elif kind == "status":
+            self.status.set(message[1])
+        elif kind == "scan":
+            _, signals, self.spectrum, path, synced, changes = message
+            self.show_hits(signals, changes)
+            self.apply_spectrum(self.spectrum)
+            if self.spectrum["label"] == "FM":
+                self.last_fm = {row.hz: row.above_floor for row in signals}
+                self.show_nearby()
+            self.show_saved()
+            remark = ("SDR++ bookmarks synced." if synced else
+                      "CSV and SDR++ bookmarks saved." if signals else
+                      "Try a lower threshold or check antenna coverage.")
+            new = sum(change.kind == "new" for change in changes)
+            gone = sum(change.kind == "gone" for change in changes)
+            moved = sum(change.kind in ("stronger", "weaker") for change in changes)
+            summary = (f" · {new} new · {gone} gone · {moved} changed" if changes else "")
+            self.status.set(f"{len(signals)} signals{summary} · {path.name} · {remark}")
+        return redraw_audio
 
     def draw_spectrum(self, _event=None):
         graph = self.chart
@@ -1987,20 +2703,37 @@ class Scanner:
 
     def refresh_aircraft(self):
         now = time.monotonic()
-        rows = []
+        if now - self.aircraft_table_at < 0.5:
+            self.draw_radar()
+            return
+        self.aircraft_table_at = now
+        desired = {}
         for plane in self.aircraft:
             if now - plane.last_seen >= 120:
                 continue
             miles = receiver.air_distance(plane.position, self.catalog["center"]) if plane.position else None
-            rows.append(((plane.call or plane.address, f"{plane.altitude:,} ft" if plane.altitude is not None else "—",
-                          f"{plane.speed:.0f} kt" if plane.speed is not None else "—",
-                          f"{miles:.1f}" if miles is not None else "—",
-                          plane.position_quality or "—", plane.messages, f"{now - plane.last_seen:.0f} s"), None))
-        self.fill(self.flight_table, rows)
+            desired[plane.address] = (
+                plane.call or plane.address,
+                f"{plane.altitude:,} ft" if plane.altitude is not None else "—",
+                f"{plane.speed:.0f} kt" if plane.speed is not None else "—",
+                f"{miles:.1f}" if miles is not None else "—",
+                plane.position_quality or "—", plane.messages, f"{now - plane.last_seen:.0f} s")
+        tree = self.flight_table
+        existing = set(tree.get_children())
+        for index, (iid, values) in enumerate(desired.items()):
+            if iid in existing:
+                current = tree.item(iid, "values")
+                if tuple(str(value) for value in current) != tuple(str(value) for value in values):
+                    tree.item(iid, values=values)
+            else:
+                tree.insert("", "end", iid=iid, values=values,
+                            tags=("alternate",) if index % 2 else ())
+        for iid in existing - set(desired):
+            tree.delete(iid)
         if self.aircraft:
             fixes = sum(plane.position is not None and now - plane.position_seen < 45
                         for plane in self.aircraft)
-            self.plane_count.set(f"{len(rows)} aircraft heard · {fixes} current fixes")
+            self.plane_count.set(f"{len(desired)} aircraft heard · {fixes} current fixes")
         self.draw_radar()
 
     def draw_radar(self, _event=None):
@@ -2056,9 +2789,18 @@ class Scanner:
             self.save_audio_preferences()
         if self.capture is not None:
             self.closing = True
+            if self.close_job is None:
+                self.close_job = self.window.after(2000, self.force_close)
             self.stop_receiver()
         else:
             self.window.destroy()
+
+    def force_close(self):
+        self.close_job = None
+        try:
+            self.window.destroy()
+        except tk.TclError:
+            pass
 
     def open_files(self):
         RESULTS.mkdir(exist_ok=True)
@@ -2074,9 +2816,10 @@ class Scanner:
             if sdrpp_running():
                 self.status.set("Close SDR++ to sync bookmarks, or import the bookmark JSON in Frequency Manager.")
                 return
-            if RESULTS.is_dir() and any(RESULTS.glob("*-bookmarks.json")) and not publish_bookmarks():
-                self.status.set("Use Frequency Manager → Import to load the saved JSON.")
-                return
+            if RESULTS.is_dir() and any(RESULTS.glob("*-bookmarks.json")) and FREQUENCY_MANAGER.is_file():
+                if not publish_bookmarks():
+                    self.status.set("Use Frequency Manager → Import to load the saved JSON.")
+                    return
             subprocess.Popen([str(SDRPP)], cwd=SDRPP.parent)
             self.status.set("In SDR++, open Frequency Manager and double-click a saved channel.")
         except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:

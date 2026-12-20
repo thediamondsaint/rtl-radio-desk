@@ -14,6 +14,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from audio_monitor import AudioAnalyzer, AudioFilter
 
@@ -32,8 +33,16 @@ class Capture:
     def stop(self):
         self.cancelled.set()
         with self.lock:
-            if self.process is not None and self.process.poll() is None:
-                self.process.terminate()
+            process = self.process
+        if process is not None and process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    process.kill()
+                except OSError:
+                    pass
 
 
 _winmm = ct.WinDLL("winmm")
@@ -121,11 +130,76 @@ class WavePlayer:
         _check_audio(_winmm.waveOutUnprepareHeader(self.handle, ct.byref(header), ct.sizeof(header)))
 
     def close(self):
-        _winmm.waveOutReset(self.handle)
+        handle = self.handle
+        if not handle:
+            return
+        self.handle = None
+        try:
+            _winmm.waveOutReset(handle)
+        except Exception:
+            pass
         for header, _ in self.pending:
-            self.release(header)
+            try:
+                _winmm.waveOutUnprepareHeader(handle, ct.byref(header), ct.sizeof(header))
+            except Exception:
+                pass
         self.pending.clear()
-        _check_audio(_winmm.waveOutClose(self.handle))
+        try:
+            _winmm.waveOutClose(handle)
+        except Exception:
+            pass
+
+
+class AudioRecorder:
+    """Write processed mono 16-bit PCM to a WAV file, bounded by max_seconds."""
+
+    def __init__(self, path, rate, max_seconds=600):
+        import wave
+
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.rate = rate
+        self.max_frames = max(1, int(rate * max_seconds))
+        self.frames = 0
+        self.closed = False
+        self.limit_reached = False
+        self.error = ""
+        self._wave = wave.open(str(self.path), "wb")
+        self._wave.setnchannels(1)
+        self._wave.setsampwidth(2)
+        self._wave.setframerate(rate)
+
+    def write(self, pcm_bytes):
+        if self.closed or self.error:
+            return
+        allowed = (self.max_frames - self.frames) * 2
+        if allowed <= 0:
+            self.limit_reached = True
+            return
+        data = pcm_bytes[:allowed]
+        try:
+            self._wave.writeframes(data)
+        except Exception as error:  # disk full or device error must not kill audio
+            self.error = str(error)
+            self.close()
+            return
+        self.frames += len(data) // 2
+        if self.frames >= self.max_frames:
+            self.limit_reached = True
+
+    @property
+    def duration(self):
+        return self.frames / self.rate if self.rate else 0.0
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        try:
+            self._wave.close()
+        except Exception as error:
+            if not self.error:
+                self.error = str(error)
 
 
 def receiver_error(log):
@@ -138,12 +212,17 @@ def receiver_error(log):
 
 
 def listen(executable, frequency, mode, device, capture, volume, notify,
-           squelch=0, quiet_timeout=None, gain=32.8, equalizer=lambda: "Flat"):
+           squelch=0, quiet_timeout=None, gain=32.8, equalizer=lambda: "Flat", recorder=None,
+           max_duration=None):
     modes = {"WFM": "wbfm", "NFM": "fm", "AM": "am",
              "USB": "usb", "LSB": "lsb", "CW": "usb"}
+    if mode not in modes:
+        raise ValueError(f"Unsupported listening mode: {mode}")
     rate = 32_000 if mode == "WFM" else 24_000
-    frequency = frequency - 700 if mode == "CW" else frequency
-    commands = [str(executable), "-f", str(frequency), "-M", modes[mode]]
+    tuned = frequency - 700 if mode == "CW" else frequency
+    commands = [str(executable), "-f", str(tuned), "-M", modes[mode]]
+    if tuned < 24_000_000:
+        commands += ["-E", "direct"]
     if gain is not None:
         commands += ["-g", str(gain)]
     if squelch:
@@ -152,6 +231,7 @@ def listen(executable, frequency, mode, device, capture, volume, notify,
     analyzer = AudioAnalyzer(rate)
     audio_filter = AudioFilter(rate)
     player = WavePlayer(device, rate)
+    leftover = b""
     try:
         with tempfile.TemporaryFile() as log, subprocess.Popen(
             commands, cwd=executable.parent, stdout=subprocess.PIPE, stderr=log,
@@ -160,14 +240,20 @@ def listen(executable, frequency, mode, device, capture, volume, notify,
             capture.attach(demodulator)
             last_update = 0.0
             last_active = time.monotonic()
+            started = last_active
             try:
                 while not capture.cancelled.is_set():
+                    if max_duration is not None and time.monotonic() - started >= max_duration:
+                        break
                     block = demodulator.stdout.read(4096)
                     if not block:
                         if not capture.cancelled.is_set():
                             raise RuntimeError(receiver_error(log))
                         break
-                    raw = array.array("h", block[:len(block) & ~1])
+                    data = leftover + block
+                    even = len(data) & ~1
+                    leftover = data[even:]
+                    raw = array.array("h", data[:even])
                     now = time.monotonic()
                     if quiet_timeout is not None and raw:
                         if max(map(abs, raw)) > 120:
@@ -175,7 +261,10 @@ def listen(executable, frequency, mode, device, capture, volume, notify,
                         elif now - last_active > quiet_timeout:
                             break
                     audio = audio_filter.apply(raw, equalizer(), volume())
-                    player.write(audio.tobytes(), capture.cancelled)
+                    encoded = audio.tobytes()
+                    if recorder is not None:
+                        recorder.write(encoded)
+                    player.write(encoded, capture.cancelled)
                     if now - last_update >= 0.10 and raw:
                         notify(analyzer.read(raw, audio))
                         last_update = time.monotonic()
@@ -183,6 +272,8 @@ def listen(executable, frequency, mode, device, capture, volume, notify,
                 if demodulator.poll() is None:
                     demodulator.terminate()
     finally:
+        if recorder is not None:
+            recorder.close()
         player.close()
 
 
@@ -455,7 +546,7 @@ class VoiceProbe:
             powers.append([abs(sum(weight * sample for weight, sample in zip(kernel, samples))) ** 2
                            for kernel in self.weights])
         if not powers:
-            return 0.0
+            return None
         channel = max(statistics.mean(row[i] for row in powers) for i in range(3))
         floor = statistics.median(statistics.mean(row[i] for row in powers) for i in range(3, 9))
         return 10 * math.log10((1 + channel) / (1 + floor))
@@ -476,6 +567,8 @@ def watch_voice(executable, channels, priority, threshold, device, capture, volu
                 channel = schedule[position]
                 position = (position + 1) % len(schedule)
                 strength = probe.measure(channel.hz)
+                if strength is None:
+                    continue
                 if strength >= threshold:
                     break
             else:

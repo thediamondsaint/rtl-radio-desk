@@ -1,11 +1,22 @@
 """Unit tests for the audio processing and helper functions used by Radio Desk."""
 
 import math
+import subprocess
+import tempfile
+import time
 import unittest
+import wave
 from array import array
+from datetime import datetime
+from pathlib import Path
 
 import audio_monitor
+import band_plan
+import public_safety
+import radio_profile
+import receiver
 import scanner
+import setup_tools
 
 
 def tone(frequency, amplitude=4000, count=4800, rate=24000):
@@ -155,6 +166,183 @@ class WaterfallTests(unittest.TestCase):
         self.assertEqual(scanner.Scanner.format_gain(0.0), "0")
         self.assertEqual(scanner.Scanner.format_gain(-12.0), "-12")
         self.assertEqual(scanner.Scanner.format_gain(3.5), "+3.5")
+
+
+class SmartHelperTests(unittest.TestCase):
+    def test_diff_scans(self):
+        previous = [scanner.Signal(100_000_000, 10.0, "NFM"), scanner.Signal(101_000_000, 12.0, "NFM"),
+                    scanner.Signal(102_000_000, 8.0, "NFM")]
+        current = [scanner.Signal(100_000_000, 11.0, "NFM"), scanner.Signal(101_000_000, 16.5, "NFM"),
+                   scanner.Signal(103_000_000, 9.0, "NFM")]
+        changes = {(change.kind, change.hz): change for change in scanner.diff_scans(previous, current)}
+        self.assertIn(("stronger", 101_000_000), changes)
+        self.assertAlmostEqual(changes[("stronger", 101_000_000)].delta_db, 4.5)
+        self.assertIn(("gone", 102_000_000), changes)
+        self.assertIn(("new", 103_000_000), changes)
+        self.assertNotIn(("stronger", 100_000_000), changes)
+        self.assertEqual(scanner.diff_scans([], current)[0].kind, "new")
+        self.assertEqual([change.kind for change in scanner.diff_scans(previous, previous)], [])
+
+    def test_suggest_threshold(self):
+        self.assertEqual(scanner.suggest_threshold([-50.0] * 20), 4.0)
+        quiet = [-70 + ((index % 5) - 2) for index in range(100)]
+        self.assertEqual(scanner.suggest_threshold(quiet), 4.0)
+        noisy = [-70 + (index % 17) * 0.8 for index in range(120)]
+        self.assertGreater(scanner.suggest_threshold(noisy), 4.0)
+        spiked = quiet[:] + [-20.0]
+        self.assertEqual(scanner.suggest_threshold(spiked), 4.0)
+        self.assertGreaterEqual(scanner.suggest_threshold(quiet, ceiling=10), 4.0)
+        self.assertEqual(scanner.suggest_threshold([1.0, 2.0]), 4.0)
+
+    def test_identify_frequency(self):
+        self.assertEqual(scanner.identify_frequency(27_185_000), "CB 19 · highway · CB")
+        self.assertIn("emergency", scanner.identify_frequency(121_500_000))
+        self.assertTrue(scanner.identify_frequency(121_500_000).endswith("· Airband"))
+        self.assertIn("FRS/GMRS 1", scanner.identify_frequency(462_562_500))
+        self.assertIn("APRS", scanner.identify_frequency(144_390_000))
+        self.assertEqual(band_plan.resolve_channel(446_006_250), ("PMR", "PMR446 1"))
+        self.assertIsNone(band_plan.resolve_channel(27_190_000, 1000))
+        catalog = {"stations": [{"frequency_hz": 98_500_000, "call": "WFSY", "city": "Panama City, FL"}]}
+        self.assertEqual(scanner.identify_frequency(98_500_000, catalog), "WFSY · Panama City, FL")
+        local = {"banks": {"My channels": [{"hz": 155_123_000, "name": "Test Fire"}]}, "digital": []}
+        self.assertEqual(scanner.identify_frequency(155_123_000, None, local), "Test Fire · My channels")
+        self.assertTrue(scanner.identify_frequency(459_900_000).startswith("In "))
+        self.assertEqual(scanner.identify_frequency(10_000), "")
+
+    def test_recording_path(self):
+        when = datetime(2026, 12, 19, 23, 45, 1)
+        path = scanner.recording_path(scanner.Signal(144_390_000, None, "NFM"), Path("C:/tmp"), when)
+        self.assertEqual(path.name, "144.39MHz_NFM_2026-12-19_23-45-01_000.wav")
+        path = scanner.recording_path(scanner.Signal(98_500_000, None, "WFM"), Path("C:/tmp"), when)
+        self.assertEqual(path.name, "98.5MHz_WFM_2026-12-19_23-45-01_000.wav")
+
+    def test_activity_format(self):
+        row = ["2026-12-19T20:05:13-06:00", "118.95", "Tower", "+7.8"]
+        display = scanner.format_activity_row(row)
+        self.assertEqual(display[0], "12-19 20:05:13")
+        self.assertEqual(display[3], "+7.8 dB")
+        self.assertIsNone(scanner.format_activity_row(["short"]))
+        self.assertEqual(scanner.format_activity_row(["bad", "1", "x", "5"])[0], "bad")
+
+    def test_bookmark_manager_helpers(self):
+        library = {"bookmarks": {"A": {"frequency": 100_000_000, "mode": 1, "bandwidth": 1}}}
+        renamed = scanner.rename_bookmark(library, "A", "B")
+        self.assertIn("B", renamed["bookmarks"])
+        self.assertNotIn("A", renamed["bookmarks"])
+        with self.assertRaises(ValueError):
+            scanner.rename_bookmark(renamed, "B", "  ")
+        scanner.delete_bookmark(renamed, "B")
+        self.assertEqual(renamed["bookmarks"], {})
+        with self.assertRaises(KeyError):
+            scanner.delete_bookmark(renamed, "B")
+        records = [
+            {"search": "98.5 WFM WFSY Favorites"},
+            {"search": "446.0 NFM calling 70cm"},
+            {"search": "121.5 AM guard Airband"},
+        ]
+        self.assertEqual(len(scanner.filter_saved_records(records, "wfm wfsy")), 1)
+        self.assertEqual(len(scanner.filter_saved_records(records, "")), 3)
+        self.assertEqual(scanner.filter_saved_records(records, "zzz"), [])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "test-bookmarks.json"
+            path.write_text('{"bookmarks": {"Good": {"frequency": 1e8, "mode": 1}, "Bad": 5}}',
+                            encoding="utf-8")
+            loaded = scanner.load_bookmark_file(path)
+            self.assertEqual(list(loaded["bookmarks"]), ["Good"])
+            broken = Path(directory) / "broken.json"
+            broken.write_text("not json", encoding="utf-8")
+            self.assertEqual(scanner.load_bookmark_file(broken), {"bookmarks": {}})
+            weird = Path(directory) / "weird.json"
+            weird.write_text('{"bookmarks": {"Inf": {"frequency": Infinity, "mode": 1}, '
+                             '"Neg": {"frequency": -5, "mode": 1}}}', encoding="utf-8")
+            self.assertEqual(scanner.load_bookmark_file(weird), {"bookmarks": {}})
+
+    def test_audio_recorder_wav(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "clip.wav"
+            recorder = receiver.AudioRecorder(path, 24000, max_seconds=1)
+            tone = array("h", (int(3000 * math.sin(2 * math.pi * 440 * i / 24000)) for i in range(4800)))
+            recorder.write(tone[:2400].tobytes())
+            recorder.write(tone[2400:].tobytes())
+            recorder.close()
+            recorder.close()
+            self.assertFalse(recorder.error)
+            self.assertAlmostEqual(recorder.duration, 0.2, delta=0.02)
+            with wave.open(str(path), "rb") as wav:
+                self.assertEqual(wav.getnchannels(), 1)
+                self.assertEqual(wav.getsampwidth(), 2)
+                self.assertEqual(wav.getframerate(), 24000)
+                frames = wav.readframes(wav.getnframes())
+                self.assertEqual(len(frames), 4800 * 2)
+            limited = receiver.AudioRecorder(Path(directory) / "limited.wav", 1000, max_seconds=0.01)
+            limited.write(b"\x00\x00" * 1000)
+            limited.close()
+            self.assertTrue(limited.limit_reached)
+            self.assertAlmostEqual(limited.duration, 0.01, delta=0.002)
+
+    def test_rtl_power_direct_sampling_flag(self):
+        shortwave = scanner.rtl_power_arguments(band_plan.BANDS["Shortwave · 49 m (5.9–6.2 MHz)"], 5)
+        fm = scanner.rtl_power_arguments(band_plan.BANDS["FM broadcast (88–108 MHz)"], 5)
+        self.assertIn("-D", shortwave)
+        self.assertNotIn("-D", fm)
+
+    def test_find_signals_live_resolution_and_labels(self):
+        # Resampled live waterfall grid for Airband (480 columns -> ~39.6 kHz spacing)
+        band = band_plan.BANDS["Airband voice (118–137 MHz)"]
+        count = 480
+        start, stop = band.start, band.stop
+        frequencies = [start + (index + 0.5) * (stop - start) / count for index in range(count)]
+        powers = [-70.0 for _ in frequencies]
+        guard = 121_500_000
+        nearest = min(range(count), key=lambda index: abs(frequencies[index] - guard))
+        for index in range(max(0, nearest - 2), min(count, nearest + 3)):
+            powers[index] = -32.0
+        signals = scanner.find_signals(frequencies, powers, 10, band, [], {121_500_000: "121.5 guard"})
+        self.assertTrue(any(abs(signal.hz - guard) < 100_000 for signal in signals))
+        # Peak detection path snaps shortcut channel labels
+        marine = band_plan.BANDS["Marine VHF (156–162.05 MHz)"]
+        frequencies = [marine.start + (index + 0.5) * (marine.stop - marine.start) / count
+                       for index in range(count)]
+        powers = [-70.0 for _ in frequencies]
+        index = min(range(count), key=lambda item: abs(frequencies[item] - 156_800_000))
+        powers[index] = -30.0
+        signals = scanner.find_signals(frequencies, powers, 10, marine, [], {156_800_000: "Marine Ch 16"})
+        self.assertTrue(signals)
+        self.assertEqual(signals[0].calls, "Marine Ch 16")
+
+    def test_public_safety_hardening(self):
+        self.assertGreater(public_safety._version_key(Path("jmbe-3.10.0.jar")),
+                           public_safety._version_key(Path("jmbe-3.9.0.jar")))
+        document = public_safety.playlist([(155_000_000, "Bad", "Area", "P25", ""), ("bad",)])
+        root = document.getroot()
+        children = list(root)
+        self.assertEqual(len(children), 1)
+        self.assertEqual(children[0].get("name"), "Bad")
+        self.assertEqual(public_safety.banks({"banks": {"Test": [{"hz": 1, "name": "x"}, 3,
+                                                                    {"bad": "row"}]}})["Test"],
+                         (receiver.VoiceChannel(1, "x"),))
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory) / "Radio Desk Test"
+            folder.mkdir()
+            script = folder / "creator.bat"
+            script.write_text("@echo off\r\necho created>\"%~1\"\r\n", encoding="ascii")
+            partial = folder / "out part.jar"
+            result = subprocess.run(setup_tools._creator_command(script, partial), cwd=folder,
+                                    capture_output=True, text=True, timeout=10,
+                                    creationflags=subprocess.CREATE_NO_WINDOW)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertTrue(partial.is_file())
+        with self.assertRaises(ValueError):
+            radio_profile.request("http://example.com/file.zip")
+
+    def test_profile_atomic_json(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "profile.json"
+            radio_profile.write_json(path, {"zip": "32455", "list": [1, 2]})
+            radio_profile.write_json(path, {"zip": "32456", "list": []})
+            self.assertEqual(radio_profile._read_json(path, {}), {"zip": "32456", "list": []})
+            self.assertEqual(radio_profile._read_json(Path(directory) / "missing.json", {}), {})
+            self.assertEqual(radio_profile._read_json(path, []), [])
 
 
 if __name__ == "__main__":

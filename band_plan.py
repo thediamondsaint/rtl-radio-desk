@@ -77,7 +77,6 @@ CHANNEL_PLANS = {
         14_670_000: "CHU 14.670 MHz time signal",
         15_000_000: "WWV/WWVH 15 MHz time signal",
         20_000_000: "WWV 20 MHz time signal",
-        27_185_000: "CB 19 · highway (27.185 MHz)",
     },
     "CB": _cb_channels(),
     "10m": {
@@ -309,3 +308,16 @@ def bands_for_category(category):
 def band_for_label(label):
     """Return the picker key whose saved spectrum label matches, or None."""
     return next((name for name, band in BANDS.items() if band.label == label), None)
+
+
+def resolve_channel(hz, tolerance_hz=5_000):
+    """Find the nearest named shortcut channel within tolerance: (label, name) or None."""
+    best = None
+    best_difference = None
+    for label, plan in CHANNEL_PLANS.items():
+        for frequency, name in plan.items():
+            difference = abs(frequency - hz)
+            if difference <= tolerance_hz and (best_difference is None or difference < best_difference):
+                best = (label, name)
+                best_difference = difference
+    return best

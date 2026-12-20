@@ -174,13 +174,28 @@ details p { margin: 10px 0 0; color: var(--muted); }
     <div class="stats">
       <div class="stat"><strong>40</strong><span>built-in bands</span></div>
       <div class="stat"><strong>10</strong><span>radio categories</span></div>
-      <div class="stat"><strong>138+</strong><span>shortcut channels</span></div>
-      <div class="stat"><strong>8</strong><span>EQ bands</span></div>
+      <div class="stat"><strong>137+</strong><span>shortcut channels</span></div>
+      <div class="stat"><strong>5</strong><span>new features</span></div>
       <div class="stat"><strong>7</strong><span>workspace tabs</span></div>
-      <div class="stat"><strong>14</strong><span>unit tests passing</span></div>
+      <div class="stat"><strong>25</strong><span>unit tests passing</span></div>
     </div>
   </div>
 </header>
+
+<section id="new-features">
+  <div class="wrap">
+    <h2><span class="kicker">Audit release</span>Intelligent hunting, recording &amp; smarter scans</h2>
+    <p class="section-lead">A full audit of the app’s core, receiver, profile and installer code led to a set of reliability fixes plus five new capabilities — built with stdlib and Tkinter only.</p>
+    <div class="cards">
+      <div class="card"><span class="icons">🎯</span><h4>Find activity (smart hunt)</h4><p>Automatically sweeps the selected band, ranks newly appearing or changing signals ahead of static carriers, tunes <code>rtl_fm</code> to the best candidate, plays it for you, and moves on when it goes quiet.</p></div>
+      <div class="card"><span class="icons">⏺️</span><h4>WAV audio recorder</h4><p>One-click Record turns the processed live audio into timestamped 16-bit WAV files under <code>Scans/Recordings</code>, with a live REC timer and an Open recordings button.</p></div>
+      <div class="card"><span class="icons">🔀</span><h4>Changes since last scan</h4><p>Every scan is compared with the previous scan of the same band. The results table adds a Change column (NEW, +dB, −dB) and the status line reports new, gone and changed signals.</p></div>
+      <div class="card"><span class="icons">🏷️</span><h4>Frequency identity hint</h4><p>As you type or step a frequency, Radio Desk looks it up across shortcut channels, local FM calls, public-safety banks, digital channels and the band catalogue — e.g. “CB 19 · highway · CB”.</p></div>
+      <div class="card"><span class="icons">🗂️</span><h4>Saved channels manager</h4><p>Search bookmarks, rename or delete them, export all lists as one SDR++ JSON, and mirror deletions back to SDR++ when it is closed.</p></div>
+      <div class="card"><span class="icons">🛡️</span><h4>Full audit fixes</h4><p>Event-pump and worker-failure recovery, non-blocking dock layout at minimum size, incremental aircraft table, HF direct sampling, safer bookmark/profile/installer handling, faster activity log and keyboard EQ.</p></div>
+    </div>
+  </div>
+</section>
 
 <section id="tour">
   <div class="wrap">
@@ -196,8 +211,9 @@ details p { margin: 10px 0 0; color: var(--muted); }
         <h3>Band scanner with 40 bands &amp; 10 categories</h3>
         <p>The heart of the app. Pick a broad category — Broadcast, Shortwave &amp; HF, Amateur radio, Aviation, Marine, Weather &amp; space, Public safety &amp; business, Consumer radios, Data &amp; remote control or Custom — and the band list filters to matching services. Every band carries its own frequency range, demodulation mode, bin size, peak-hold setting, scan threshold and a plain-language tuning hint.</p>
         <ul class="checklist">
-          <li><strong>Live RF waterfall</strong> streams continuous <code>rtl_power</code> sweeps once per second into a scrolling spectrogram, with peak-hold for wide peaks.</li>
-          <li><strong>Scan &amp; save</strong> finds signals above the noise floor, ranks them by strength, guesses FM station call signs from local data, and writes timestamped CSVs.</li>
+          <li><strong>Live RF waterfall</strong> streams continuous <code>rtl_power</code> sweeps into a scrolling spectrogram, with peak-hold for wide peaks.</li>
+          <li><strong>Find activity</strong> hunts automatically: sweeps repeatedly, ranks new or changing signals above static ones, tunes to the best candidate and moves on when it goes quiet. <strong>Auto</strong> suggests a threshold from the measured noise spread.</li>
+          <li><strong>Scan &amp; save</strong> finds signals above the noise floor, ranks them by strength, compares against the previous scan of that band (Change column: NEW / +dB / −dB), guesses FM call signs, and writes timestamped CSVs.</li>
           <li><strong>Shortcut channels</strong> show built-in named frequencies for the selected band — CB 1–40, FRS/GMRS 22, PMR446 8, MURS 5, marine channels, WX-1–7, ham calling frequencies, NOAA APT satellites, time signals and more.</li>
           <li><strong>Click to tune, double-click to listen</strong> from either the detected results or the shortcut table; spectrum and waterfall are restored from the last scan on launch.</li>
         </ul>
@@ -217,6 +233,7 @@ details p { margin: 10px 0 0; color: var(--muted); }
           <li><strong>True response curve</strong>: the preview graph is computed from the same peaking-biquad coefficients as the audio DSP, at the current mode’s sample rate (24 kHz or 32 kHz for WFM).</li>
           <li><strong>Squelch modes</strong>: Auto (mode-aware for VHF/UHF voice), Off or manual; closed gates show “Squelch closed” instead of an empty meter.</li>
           <li><strong>Output control</strong>: pick any Windows audio device, test tone, volume slider, mute button and RF gain.</li>
+          <li><strong>Record to WAV</strong>: timestamped mono 16-bit PCM files with live REC timer; recordings automatically stop with the receiver and open from Saved channels.</li>
         </ul>
       </div>
     </div>
@@ -298,6 +315,7 @@ details p { margin: 10px 0 0; color: var(--muted); }
         <p>Keep persistent bookmarks per scan list and push them straight into SDR++’s frequency manager. Open saved scan folders or launch SDR++ with the current bookmarks loaded.</p>
         <ul class="checklist">
           <li>Bookmarks are created from scan hits with frequency, mode and bandwidth ready for SDR++.</li>
+          <li>Filter, rename, delete, export all as one SDR++ JSON, and open the recordings folder; deletions mirror into SDR++ when it is closed.</li>
           <li>“Open SDR++ with bookmarks” updates SDR++’s frequency manager config while preserving a one-time backup.</li>
           <li>“Open saved files” jumps to the local Scans folder for CSV exports and bookmark JSON.</li>
         </ul>
@@ -309,7 +327,7 @@ details p { margin: 10px 0 0; color: var(--muted); }
       <div class="card"><span class="icons">⌨️</span><h4>Keyboard first</h4><p><code>Ctrl+Enter</code> starts listening; <code>Ctrl+M</code> toggles mute; <code>Enter</code> in frequency boxes tunes immediately; click rows to tune, double-click to listen.</p></div>
       <div class="card"><span class="icons">📍</span><h4>Local setup</h4><p>Setup asks for ZIP code, search radius, RTL utilities folder and optional SDR++ path. Everything is stored under <code>%LOCALAPPDATA%\RadioDesk</code> on your PC.</p></div>
       <div class="card"><span class="icons">📊</span><h4>Waterfalls everywhere</h4><p>RF waterfall on the Band scanner and audio waterfall on the Audio monitor share the same palette/rendering code and PPM photo pipeline.</p></div>
-      <div class="card"><span class="icons">🧪</span><h4>Tested DSP core</h4><p>14 <code>unittest</code> checks cover the equalizer (flat/boost/cut/continuity), response curve, waterfall color LUT and rendering, rtl_power parsing, the band catalogue, shortcut-channel precedence and saved-label mapping.</p></div>
+      <div class="card"><span class="icons">🧪</span><h4>Tested DSP core</h4><p>25 <code>unittest</code> checks cover the equalizer (flat/boost/cut/continuity), response curve, waterfall color LUT and rendering, rtl_power parsing, the band catalogue, shortcut-channel precedence and saved-label mapping.</p></div>
       <div class="card"><span class="icons">🔒</span><h4>Receive-only by design</h4><p>Radio Desk only listens with an RTL-SDR dongle; one tuner serves one app at a time (Radio Desk, SDR++ or SDRTrunk).</p></div>
     </div>
   </div>
@@ -364,7 +382,7 @@ details p { margin: 10px 0 0; color: var(--muted); }
                 <span>3 MHz – 30 MHz</span>
                 <span>bin 2.5 kHz</span>
                 <span>threshold 10 dB</span>
-                <span>8 channels</span>
+                <span>7 channels</span>
               </div>
             </article>
             <article class="band-card">
@@ -791,7 +809,7 @@ python scanner.py</code></pre>
       <div class="card">
         <h4>3 · Verify the build</h4>
 <pre><code>python -m unittest test_radio_desk</code></pre>
-        <p>Touches the audio DSP, waterfall renderer, <code>rtl_power</code> parsing and band catalogue — 14 unit tests, no hardware needed.</p>
+        <p>Touches the audio DSP, waterfall renderer, <code>rtl_power</code> parsing and band catalogue — 25 unit tests, no hardware needed.</p>
       </div>
       <div class="card">
         <h4>4 · Free the dongle</h4>

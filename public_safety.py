@@ -2,8 +2,10 @@
 
 import json
 import os
+import re
 import subprocess
 import sys
+import tempfile
 import xml.etree.ElementTree as xml
 from pathlib import Path
 
@@ -50,13 +52,18 @@ def _windows_pref_decode(value):
     return "".join(decoded)
 
 
+def _version_key(path):
+    numbers = re.findall(r"\d+", path.name)
+    return tuple(int(value) for value in numbers) if numbers else (0,)
+
+
 def configure_jmbe():
     """Point SDRTrunk's saved preference at the JMBE codec built by setup."""
     if sys.platform != "win32":
         return
     import winreg
 
-    jars = sorted((TRUNK_PROFILE / "jmbe").glob("jmbe-*.jar"))
+    jars = sorted((TRUNK_PROFILE / "jmbe").glob("jmbe-*.jar"), key=_version_key)
     if not jars:
         return
     jar = jars[-1]
@@ -69,17 +76,42 @@ def configure_jmbe():
             winreg.SetValueEx(key, JMBE_PREF_VALUE, 0, winreg.REG_SZ, _windows_pref_encode(str(jar)))
 
 
-def channel_data(zip_code):
-    local = json.loads(LOCAL_CHANNELS.read_text(encoding="utf-8")) if LOCAL_CHANNELS.exists() else {}
-    if local.get("zip") == zip_code:
-        return local
+def _default_channel_data(zip_code):
     return {"zip": zip_code, "banks": {}, "digital": [], "sources": {}, "quick": {}}
+
+
+def channel_data(zip_code):
+    local = {}
+    try:
+        loaded = json.loads(LOCAL_CHANNELS.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        loaded = {}
+    if isinstance(loaded, dict) and loaded.get("zip") == zip_code:
+        local = loaded
+    data = _default_channel_data(zip_code)
+    if not local:
+        return data
+    for key in ("banks", "sources", "quick"):
+        if isinstance(local.get(key), dict):
+            data[key] = local[key]
+    if isinstance(local.get("digital"), list):
+        data["digital"] = [row for row in local["digital"]
+                           if isinstance(row, (list, tuple)) and len(row) == 5]
+    return data
 
 
 def banks(data):
     defaults = {"Fire & EMS": (), "Aviation voice": (), "NOAA weather": WEATHER, "My channels": ()}
-    defaults.update({name: tuple(VoiceChannel(**channel) for channel in channels)
-                     for name, channels in data["banks"].items()})
+    for name, channels in data.get("banks", {}).items():
+        if not isinstance(channels, list):
+            continue
+        valid = []
+        for row in channels:
+            try:
+                valid.append(VoiceChannel(**row))
+            except (TypeError, ValueError):
+                continue
+        defaults[name] = tuple(valid)
     return defaults
 
 
@@ -94,34 +126,64 @@ def playlist(digital):
     xml.register_namespace("xsi", XML_SCHEMA)
     xsi_type = f"{{{XML_SCHEMA}}}type"
     root = xml.Element("playlist", {"version": "4"})
-    for hz, name, county, mode, _ in digital:
+    decoders = {"DMR": "decodeConfigDMR", "P25": "decodeConfigP25", "NXDN": "decodeConfigNXDN"}
+    for row in digital or ():
+        if not isinstance(row, (list, tuple)) or len(row) != 5:
+            continue
+        hz, name, county, mode, _ = row
+        decoder = decoders.get(str(mode).upper())
+        if decoder is None:
+            continue
+        try:
+            frequency = str(int(hz))
+        except (TypeError, ValueError):
+            continue
         channel = xml.SubElement(root, "channel", {
-            "system": county, "site": "Conventional", "name": name, "enabled": "false",
+            "system": str(county), "site": "Conventional", "name": str(name), "enabled": "false",
         })
         xml.SubElement(channel, "decode_configuration", {
-            xsi_type: {"DMR": "decodeConfigDMR", "P25": "decodeConfigP25", "NXDN": "decodeConfigNXDN"}[mode],
-            "ignore_crc": "false", "ignore_data_calls": "true",
+            xsi_type: decoder, "ignore_crc": "false", "ignore_data_calls": "true",
         })
         xml.SubElement(channel, "source_configuration", {
-            xsi_type: "sourceConfigTuner", "source_type": "TUNER", "frequency": str(hz),
+            xsi_type: "sourceConfigTuner", "source_type": "TUNER", "frequency": frequency,
         })
     doc = xml.ElementTree(root)
     xml.indent(doc, space="  ")
     return doc
 
 
+def _atomic_write_bytes(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.name + ".", suffix=".tmp",
+                                         delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        temporary = None
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
 def launch_decoder(digital):
-    launchers = sorted(TRUNK_ROOT.glob("v*/sdr-trunk-windows-x86_64-*/bin/sdr-trunk.bat"))
+    launchers = sorted(TRUNK_ROOT.glob("v*/sdr-trunk-windows-x86_64-*/bin/sdr-trunk.bat"),
+                       key=lambda path: _version_key(path.parents[2]))
     if not launchers:
         raise FileNotFoundError("The SDRTrunk Windows bundle was not found.")
     launcher = launchers[-1]
     if digital:
         PLAYLIST_FILE.parent.mkdir(parents=True, exist_ok=True)
         playlist(digital).write(PLAYLIST_FILE, encoding="utf-8", xml_declaration=True)
+        rendered = PLAYLIST_FILE.read_bytes()
         default = TRUNK_PROFILE / "playlist" / "default.xml"
-        if not default.exists():
-            default.parent.mkdir(parents=True, exist_ok=True)
-            default.write_bytes(PLAYLIST_FILE.read_bytes())
+        if not default.exists() or default.read_bytes() != rendered:
+            if default.exists() and not (TRUNK_PROFILE / "playlist" / "default.xml.bak").exists():
+                (TRUNK_PROFILE / "playlist" / "default.xml.bak").write_bytes(default.read_bytes())
+            _atomic_write_bytes(default, rendered)
     root = launcher.parent.parent
     java = launcher.with_name("java.exe")
     if not java.is_file():
@@ -138,11 +200,13 @@ def launch_decoder(digital):
         "-classpath", str(root / "lib" / "*"), "io.github.dsheirer.gui.SDRTrunk",
     ]
     log = TRUNK_ROOT / "startup.log"
-    with log.open("w", encoding="utf-8") as output:
+    with log.open("a", encoding="utf-8") as output:
         process = subprocess.Popen(args, cwd=root, stdout=output, stderr=subprocess.STDOUT,
                                    creationflags=subprocess.CREATE_NO_WINDOW)
     try:
         process.wait(timeout=1.2)
     except subprocess.TimeoutExpired:
-        return
-    raise RuntimeError(f"SDRTrunk exited during startup. See {log}.")
+        return process
+    if process.returncode:
+        raise RuntimeError(f"SDRTrunk exited during startup with code {process.returncode}. See {log}.")
+    return None

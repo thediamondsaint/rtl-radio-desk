@@ -213,19 +213,29 @@ def receiver_error(log):
 
 def listen(executable, frequency, mode, device, capture, volume, notify,
            squelch=0, quiet_timeout=None, gain=32.8, equalizer=lambda: "Flat", recorder=None,
-           max_duration=None):
+           max_duration=None, rf_notify=None, rf_fps=lambda: 0, pcm_preview=None):
     modes = {"WFM": "wbfm", "NFM": "fm", "AM": "am",
              "USB": "usb", "LSB": "lsb", "CW": "usb"}
     if mode not in modes:
         raise ValueError(f"Unsupported listening mode: {mode}")
     rate = 32_000 if mode == "WFM" else 24_000
     tuned = frequency - 700 if mode == "CW" else frequency
-    commands = [str(executable), "-f", str(tuned), "-M", modes[mode]]
+    demod = None
+    if rf_notify is not None:
+        try:
+            from rf_stream import IQDemodulator
+        except ImportError:
+            rf_notify(frequency, 0, (), ())  # audio-only fallback
+        else:
+            demod = IQDemodulator(mode, squelch)
+    commands = [str(executable), "-f", str(tuned), "-M", "raw" if demod else modes[mode]]
+    if demod:
+        commands += ["-s", str(demod.iq_rate)]
     if tuned < 24_000_000:
         commands += ["-E", "direct"]
     if gain is not None:
         commands += ["-g", str(gain)]
-    if squelch:
+    if squelch and demod is None:
         commands += ["-l", str(squelch)]
     commands.append("-")
     analyzer = AudioAnalyzer(rate)
@@ -239,33 +249,56 @@ def listen(executable, frequency, mode, device, capture, volume, notify,
         ) as demodulator:
             capture.attach(demodulator)
             last_update = 0.0
+            next_rf = 0.0
+            previous_fps = 0
             last_active = time.monotonic()
             started = last_active
             try:
                 while not capture.cancelled.is_set():
                     if max_duration is not None and time.monotonic() - started >= max_duration:
                         break
-                    block = demodulator.stdout.read(4096)
+                    block = demodulator.stdout.read(16_384 if demod else 4096)
                     if not block:
                         if not capture.cancelled.is_set():
                             raise RuntimeError(receiver_error(log))
                         break
                     data = leftover + block
-                    even = len(data) & ~1
-                    leftover = data[even:]
-                    raw = array.array("h", data[:even])
+                    unit = 4 if demod else 2
+                    end = len(data) - len(data) % unit
+                    leftover = data[end:]
+                    if not end:
+                        continue
                     now = time.monotonic()
+                    opened = True
+                    if demod:
+                        iq = demod.read_iq(data[:end])
+                        fps = rf_fps()
+                        if fps != previous_fps:
+                            next_rf, previous_fps = now, fps
+                        if fps and len(iq) >= 512 and now >= next_rf:
+                            offsets, powers = demod.spectrum(iq)
+                            if rf_notify is not None:
+                                rf_notify(tuned, demod.iq_rate, offsets, powers)
+                            next_rf += 1 / fps
+                            if next_rf <= now:
+                                next_rf = now + 1 / fps
+                        pcm, opened = demod.audio(iq)
+                        raw = array.array("h", pcm.tobytes())
+                    else:
+                        raw = array.array("h", data[:end])
                     if quiet_timeout is not None and raw:
                         if max(map(abs, raw)) > 120:
                             last_active = now
                         elif now - last_active > quiet_timeout:
                             break
+                    if pcm_preview is not None:
+                        pcm_preview(raw)
                     audio = audio_filter.apply(raw, equalizer(), volume())
                     encoded = audio.tobytes()
                     if recorder is not None:
                         recorder.write(encoded)
                     player.write(encoded, capture.cancelled)
-                    if now - last_update >= 0.10 and raw:
+                    if opened and now - last_update >= 0.10 and raw:
                         notify(analyzer.read(raw, audio))
                         last_update = time.monotonic()
             finally:
@@ -553,7 +586,7 @@ class VoiceProbe:
 
 
 def watch_voice(executable, channels, priority, threshold, device, capture, volume, notify_level,
-                notify_hit, equalizer=lambda: "Flat"):
+                notify_hit, equalizer=lambda: "Flat", rf_notify=None, rf_fps=lambda: 0):
     schedule = voice_schedule(channels, priority)
     if not schedule:
         return
@@ -576,7 +609,8 @@ def watch_voice(executable, channels, priority, threshold, device, capture, volu
         if channel is not None and not capture.cancelled.is_set():
             notify_hit(channel, strength)
             listen(executable, channel.hz, channel.mode, device, capture, volume,
-                   notify_level, quiet_timeout=1.15, equalizer=equalizer)
+                   notify_level, quiet_timeout=1.15, equalizer=equalizer,
+                   rf_notify=rf_notify, rf_fps=rf_fps)
         else:
             capture.cancelled.wait(0.08)
 

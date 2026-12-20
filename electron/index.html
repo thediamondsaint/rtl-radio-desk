@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="description" content="Radio Desk Electron: an interactive RF spectrum, waterfall, and audio waveform for RTL-SDR. Try the synthetic demo without a dongle.">
+<title>Radio Desk · Electron</title><link rel="stylesheet" href="app.css"><script src="demo.js" defer></script><script src="renderer.js" defer></script></head>
+<body><main>
+<header class="masthead"><div><div class="eyebrow">RADIO DESK / ELECTRON</div><h1>RF Monitor</h1><p>Live spectrum, waterfall, and demodulated audio.</p></div><div id="status" class="status" role="status">Receiver idle</div></header>
+<div class="notice" id="source-note">Choose the synthetic demo to explore without a tuner.</div>
+<form id="controls" aria-label="Receiver controls">
+<label id="source-label">Source<select id="source"><option value="demo">Synthetic demo</option><option value="live">RTL-SDR · live</option></select></label>
+<label id="preset-label">Demo signal<select id="preset"><option value="WFM">FM broadcast</option><option value="NFM">Narrowband voice</option><option value="AM">Airband AM</option></select></label>
+<label>Frequency · MHz<input id="frequency" type="number" value="98.5" min="0.5" max="1766" step="0.000001" required></label>
+<label>Mode<select id="mode"><option>WFM</option><option>NFM</option><option>AM</option></select></label>
+<label>Refresh rate<select id="fps"><option value="10">10 fps</option><option value="20">20 fps</option><option selected value="30">30 fps</option><option value="60">60 fps</option></select></label>
+<label class="audio" id="audio-label"><input id="audio" type="checkbox">Play audio</label>
+<div class="buttons">
+<button class="primary" type="submit" id="start" aria-label="Start or apply receiver settings" title="Start or apply receiver settings"><span aria-hidden="true">▶</span></button>
+<button type="button" id="stop" aria-label="Stop receiver" title="Stop receiver"><span aria-hidden="true">■</span></button>
+<button type="button" id="freeze" aria-label="Freeze charts" title="Freeze charts, keep receiver running" aria-pressed="false"><span aria-hidden="true">Ⅱ</span></button>
+</div></form>
+<section class="panel spectrum"><h2><span class="chart-label"><span class="ordinal">01</span> RF spectrum</span><span class="subtitle">Relative power · dBFS</span></h2><canvas id="spectrum" aria-label="Live RF spectrum"></canvas></section>
+<section class="panel waterfall"><h2><span class="chart-label"><span class="ordinal">02</span> RF waterfall</span><span class="subtitle waterfall-key"><i aria-hidden="true"></i> Newest at the bottom</span></h2><canvas id="waterfall" aria-label="RF waterfall history"></canvas></section>
+<section class="panel waveform"><h2><span class="chart-label"><span class="ordinal">03</span> Audio waveform</span><span class="subtitle">Demodulated PCM · pre-volume</span></h2><canvas id="waveform" aria-label="Live audio waveform"></canvas></section>
+<footer><span id="details">Single tuner · displays follow the tuned channel</span><span id="metrics">Waiting for frames</span></footer>
+<nav id="web-links" aria-label="Project links" hidden><a href="https://github.com/thediamondsaint/rtl-radio-desk/tree/main/electron">Electron source &amp; setup</a><a href="legacy.html">Legacy Tkinter feature tour</a></nav>
+</main></body></html>

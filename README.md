@@ -1,10 +1,26 @@
-# Radio Desk
+# Radio Desk · Electron
 
-A Windows receive dashboard for an RTL-SDR dongle. Sweep any of 40 curated radio bands, listen with a real equalizer, follow aircraft with ADS-B, and save results as SDR++ bookmarks.
+A Windows RTL-SDR monitor with a live spectrum, RF waterfall, and audio waveform. The Electron app is the new front end; use its synthetic demo without plugging in a receiver.
 
-**Project page with screenshots and a full feature tour:** https://thediamondsaint.github.io/rtl-radio-desk/
+**[Try the browser demo](https://thediamondsaint.github.io/rtl-radio-desk/)** · **[Electron setup and architecture](electron/README.md)** · [Legacy feature tour](https://thediamondsaint.github.io/rtl-radio-desk/legacy.html)
 
-## First run
+## Run the desktop app
+
+Install Node.js and double-click **`Start Radio Desk.cmd`** from the repository. It opens Electron in demo mode. From a terminal:
+
+```powershell
+cd electron
+npm ci
+npm start -- --demo
+```
+
+For real reception, select **RTL-SDR · live** in Electron. Live mode also needs the Python and RTL-SDR setup described in the [Electron guide](electron/README.md). The public demo uses synthetic signals only and does not access a USB device.
+
+## Legacy Tkinter scanner
+
+Keep using `Start Scanner.cmd` or `python scanner.py` for the 40-band catalogue, smart hunt, aircraft tracking, sensor decoding, and other features not yet ported.
+
+### Legacy first run
 
 1. Install 64-bit Python 3.10 or newer with Tk and add it to PATH.
 2. Connect the RTL-SDR and install WinUSB for its receiver interface using the [RTL-SDR Windows instructions](https://www.rtl-sdr.com/rtl-sdr-quick-start-guide/).
@@ -25,6 +41,8 @@ The tuner can serve one receiver application at a time. Stop playback in other r
 | Saved channels | Filter, rename, delete, export all bookmarks as one SDR++ JSON, and open the WAV recordings folder. Closing SDR++ syncs deletions as well as additions. |
 
 AM broadcast and shortwave are scanned with direct sampling enabled (`-D`), and listening below 24 MHz adds `rtl_fm -E direct`. Reception ranges vary with the antenna, frequency, and terrain. Radio Desk displays the broadcasts it receives locally.
+
+In **Band scanner**, the live RF spectrum and waterfall follow analog audio automatically. They show the roughly 240–256 kHz slice around the tuned channel; the waveform button instead sweeps the full selected band. Use **Live RF refresh** in Band scanner or Audio monitor for **Off, 1, 2, 5, or 10 fps** without restarting playback. These are display rates, not tuner sample rates. Wide sweeps refresh when the tuner finishes each sweep. For simultaneous audio and RF, install `numpy` and `scipy` with `python -m pip install numpy scipy`; without them, analog audio and standalone band sweeps still work. ADS-B, rtl_433, and external decoder processes do not supply RF samples to Radio Desk. Hover over an icon, or focus it with Tab, to see its action.
 
 The bottom tuning dock is available on every view: step and type a frequency, change mode, adjust volume, mute, start or stop listening, record to WAV, and jump to the Audio monitor. **Ctrl+Enter** starts listening and **Ctrl+M** toggles mute.
 

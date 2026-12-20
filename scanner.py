@@ -21,6 +21,7 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 
 import public_safety
 import radio_profile
+from radio_icons import IconButton
 import receiver
 import setup_tools
 from audio_monitor import (BAND_CENTERS, CUSTOM_FILTER, FILTERS, FILTER_GAINS, FLOOR_DB, GAIN_LIMIT,
@@ -37,6 +38,7 @@ MODES = {"NFM": (0, 12500), "WFM": (1, 150000), "AM": (2, 10000),
          "USB": (4, 2800), "CW": (5, 500), "LSB": (6, 2800)}
 STEP_VALUES = ("Auto", "0.1", "1", "5", "8.33", "10", "12.5", "25", "100", "200")
 EQ_CURVE_FREQUENCIES = tuple(50 * (9000 / 50) ** (step / 96) for step in range(97))
+RF_DISPLAY_RATES = {"Off": 0, "1 fps": 1, "2 fps": 2, "5 fps": 5, "10 fps": 10}
 RF_FLOOR_OFFSET = 12
 RF_WATERFALL_SPAN = 38
 AUDIO_WATERFALL_SPAN = 84
@@ -76,7 +78,7 @@ class SetupDialog(simpledialog.Dialog):
                                    (3, "SDR++ executable (optional)", self.sdrpp)):
             ttk.Label(frame, text=name).grid(row=index, column=0, sticky="w", padx=6, pady=6)
             ttk.Entry(frame, textvariable=value, width=44).grid(row=index, column=1, padx=6)
-            ttk.Button(frame, text="Browse", command=lambda key=value: self.browse(key)).grid(
+            IconButton(frame, text="Browse", icon="folder", command=lambda key=value: self.browse(key)).grid(
                 row=index, column=2, padx=6)
         ttk.Checkbutton(frame, text="Install RTL-SDR utilities if missing", variable=self.install).grid(
             row=4, column=1, sticky="w", padx=6, pady=(8, 3))
@@ -691,6 +693,7 @@ class WaterfallView:
         self.item = None
         self.empty_item = None
         self.canvas.bind("<Configure>", self.redraw, add="+")
+        self.canvas.bind("<Map>", self.redraw, add="+")
 
     def add_row(self, values):
         self.rows.append([max(0.0, min(1.0, float(value))) for value in values])
@@ -709,7 +712,7 @@ class WaterfallView:
 
     def redraw(self, _event=None):
         width, height = self.canvas.winfo_width(), self.canvas.winfo_height()
-        if width < 12 or height < 12:
+        if width < 12 or height < 12 or not self.canvas.winfo_viewable():
             return
         if not self.rows:
             if self.item is not None:
@@ -816,6 +819,15 @@ class Scanner:
         self.close_job = None
         self.aircraft = []
         self.spectrum = None
+        self.rf_scale = None
+        self.rf_sweep = 0
+        selected_rf = profile.get("rf_display", "5 fps")
+        if not isinstance(selected_rf, str) or selected_rf not in RF_DISPLAY_RATES:
+            selected_rf = "5 fps"
+        self.rf_display = tk.StringVar(value=selected_rf)
+        self.rf_display_fps = RF_DISPLAY_RATES[selected_rf]
+        self.rf_no_iq = False
+        self.rf_iq_at = None
         self.signals = []
         self.last_fm = {}
         self.rows = {}
@@ -860,7 +872,7 @@ class Scanner:
         preset, self.eq_gains = resolve_equalizer(self.audio_filter.get(), profile.get("audio_eq"))
         self.audio_filter.set(preset)
         self.eq_labels = [tk.StringVar(value=self.format_gain(value)) for value in self.eq_gains]
-        self.waterfall_button_text = tk.StringVar(value="Live waterfall")
+        self.waterfall_button_text = tk.StringVar(value="Live RF spectrum and waterfall")
         self.audio_waterfall_at = 0.0
         self.volume_control = tk.DoubleVar(value=self.level)
         self.volume_text = tk.StringVar(value=f"{self.level:.0%}")
@@ -987,7 +999,7 @@ class Scanner:
                                   style="Muted.TLabel")
         self.location.pack(side="left", padx=22, pady=(9, 0))
         ttk.Label(header, textvariable=self.state, style="State.TLabel").pack(side="right")
-        ttk.Button(header, text="Setup", style="Small.TButton",
+        IconButton(header, text="Setup", icon="gear", style="Small.TButton",
                    command=self.edit_setup).pack(side="right", padx=(10, 0))
         ttk.Label(header, text="Ctrl+Enter listen  ·  Ctrl+M mute", style="Muted.TLabel").pack(
             side="right", padx=(0, 6))
@@ -1026,9 +1038,9 @@ class Scanner:
         self.band_range.pack(side="left", padx=12)
         ttk.Button(controls, text="Scan & save", style="Primary.TButton",
                    command=self.start_scan).pack(side="right")
-        ttk.Button(controls, textvariable=self.smart_button_text,
+        IconButton(controls, textvariable=self.smart_button_text, icons={"Find activity": "search", "Stop hunt": "stop"},
                    command=self.toggle_smart).pack(side="right", padx=(0, 7))
-        ttk.Button(controls, textvariable=self.waterfall_button_text,
+        IconButton(controls, textvariable=self.waterfall_button_text, icons={"Live RF spectrum and waterfall": "wave", "Stop live RF": "stop"},
                    command=self.toggle_waterfall).pack(side="right", padx=(0, 7))
         threshold_box = ttk.Frame(controls, style="Card.TFrame")
         threshold_box.pack(side="right", padx=8)
@@ -1036,6 +1048,7 @@ class Scanner:
         ttk.Entry(threshold_box, textvariable=self.threshold, width=4).pack(side="left", padx=4)
         ttk.Button(threshold_box, text="Auto", style="Small.TButton",
                    command=self.auto_threshold).pack(side="left")
+        self.rf_display_controls(explore)
         self.band_info = ttk.Label(explore, style="CardMuted.TLabel", wraplength=1200)
         self.band_info.pack(anchor="w", pady=(0, 8))
 
@@ -1044,11 +1057,13 @@ class Scanner:
         self.chart = tk.Canvas(visual, background=PALETTE["bg"], height=128, highlightthickness=0)
         self.chart.pack(fill="x")
         self.chart.bind("<Configure>", self.draw_spectrum)
+        self.chart.bind("<Map>", self.draw_spectrum)
         self.rf_waterfall = tk.Canvas(visual, background=PALETTE["bg"], height=116, highlightthickness=0)
-        self.rf_waterfall.pack(fill="x", pady=(5, 0))
+        if self.rf_display_fps:
+            self.rf_waterfall.pack(fill="x", pady=(5, 0))
         self.rf_view = WaterfallView(
             self.rf_waterfall,
-            empty_text="Press  Live waterfall  for a scrolling RF spectrogram · single scans appear here too")
+            empty_text="RF waterfall · history scrolls as live RF sweeps arrive")
 
         results = ttk.Frame(explore, style="Card.TFrame")
         results.pack(fill="both", expand=True)
@@ -1072,7 +1087,7 @@ class Scanner:
                                    textvariable=self.radius, width=6, command=self.show_nearby)
         radius_field.pack(side="left")
         radius_field.bind("<Return>", self.show_nearby)
-        ttk.Button(rangebar, text="Update", command=self.show_nearby).pack(side="left", padx=7)
+        IconButton(rangebar, text="Update", icon="refresh", command=self.show_nearby).pack(side="left", padx=7)
         self.nearby_count = ttk.Label(rangebar, style="CardMuted.TLabel")
         self.nearby_count.pack(side="left", padx=6)
         ttk.Button(rangebar, text="Station data", command=lambda: webbrowser.open(
@@ -1114,9 +1129,9 @@ class Scanner:
         ttk.Entry(watchbar, textvariable=self.watch_squelch, width=5).pack(side="left")
         ttk.Button(watchbar, text="Scan bank", style="Primary.TButton", command=self.start_watch).pack(
             side="left", padx=(9, 6))
-        ttk.Button(watchbar, text="Hold selected", command=self.hold_channel).pack(side="left", padx=(0, 6))
-        ttk.Button(watchbar, text="Set priority", command=self.set_priority).pack(side="left", padx=(0, 6))
-        ttk.Button(watchbar, text="Add tuned channel", command=self.add_watch_channel).pack(side="left")
+        IconButton(watchbar, text="Hold selected", icon="pause", command=self.hold_channel).pack(side="left", padx=(0, 6))
+        IconButton(watchbar, text="Set priority", icon="star", command=self.set_priority).pack(side="left", padx=(0, 6))
+        IconButton(watchbar, text="Add tuned channel", icon="plus", command=self.add_watch_channel).pack(side="left")
         ttk.Button(watchbar, text="Open digital decoder", command=self.open_decoder).pack(side="right")
         ttk.Label(safety, textvariable=self.watch_now, style="CardMuted.TLabel").pack(anchor="w", pady=(0, 7))
         safety_top = ttk.Frame(safety, style="Card.TFrame")
@@ -1130,7 +1145,7 @@ class Scanner:
         self.voice_list = self.table(analog, (("Frequency", 95), ("Channel", 245), ("Priority", 76)), height=6)
         self.digital_list = self.table(data, (("Frequency", 96), ("Channel", 220),
                                               ("Mode", 64), ("Network details", 147)), height=6)
-        ttk.Button(data, text="Add digital channel", command=self.add_digital_channel).pack(
+        IconButton(data, text="Add digital channel", icon="plus", command=self.add_digital_channel).pack(
             anchor="w", pady=(6, 0))
         log = ttk.Frame(safety, style="Card.TFrame")
         log.pack(fill="both", expand=True, pady=(12, 0))
@@ -1156,16 +1171,16 @@ class Scanner:
         savedbar.pack(fill="x", pady=(0, 8))
         ttk.Label(savedbar, text="Bookmarks", style="Heading.TLabel").pack(side="left")
         ttk.Button(savedbar, text="Open SDR++ with bookmarks", command=self.open_sdrpp).pack(side="right")
-        ttk.Button(savedbar, text="Open saved files", command=self.open_files).pack(side="right", padx=7)
+        IconButton(savedbar, text="Open saved files", icon="folder", command=self.open_files).pack(side="right", padx=7)
         manage = ttk.Frame(saved, style="Card.TFrame")
         manage.pack(fill="x", pady=(0, 8))
         ttk.Label(manage, text="Filter", style="CardMuted.TLabel").pack(side="left", padx=(0, 4))
         ttk.Entry(manage, textvariable=self.saved_query, width=24).pack(side="left", padx=(0, 8))
-        ttk.Button(manage, text="Rename", command=self.rename_saved).pack(side="left", padx=(0, 5))
-        ttk.Button(manage, text="Delete", style="Danger.TButton", command=self.delete_saved).pack(
+        IconButton(manage, text="Rename", icon="edit", command=self.rename_saved).pack(side="left", padx=(0, 5))
+        IconButton(manage, text="Delete", icon="trash", style="Danger.TButton", command=self.delete_saved).pack(
             side="left", padx=(0, 5))
-        ttk.Button(manage, text="Export all", command=self.export_bookmarks).pack(side="left", padx=(0, 5))
-        ttk.Button(manage, text="Open recordings", command=self.open_recordings).pack(side="right")
+        IconButton(manage, text="Export all", icon="export", command=self.export_bookmarks).pack(side="left", padx=(0, 5))
+        IconButton(manage, text="Open recordings", icon="folder", command=self.open_recordings).pack(side="right")
         self.saved = self.table(saved, (("Frequency", 120), ("Mode", 90),
                                         ("Name", 400), ("List", 150)))
         self.saved_query.trace_add("write", lambda *_: self.show_saved())
@@ -1181,21 +1196,21 @@ class Scanner:
         ttk.Scale(top, from_=0, to=1, variable=self.volume_control, length=128,
                   command=self.change_volume).pack(side="right", padx=(6, 8))
         ttk.Label(top, text="Volume", style="CardMuted.TLabel").pack(side="right")
-        ttk.Button(top, textvariable=self.mute_text, command=self.toggle_mute).pack(side="right", padx=(0, 12))
+        IconButton(top, textvariable=self.mute_text, icons={"Mute": "speaker", "Unmute": "muted"}, command=self.toggle_mute).pack(side="right", padx=(0, 12))
 
         bottom = ttk.Frame(dock, style="Card.TFrame")
         bottom.pack(fill="x", pady=(6, 0))
         ttk.Label(bottom, textvariable=self.audio_summary, style="CardMuted.TLabel").pack(
             side="left", padx=(0, 9))
         ttk.Progressbar(bottom, variable=self.meter, maximum=100, length=96).pack(side="left")
-        ttk.Button(bottom, text="Stop receiver", style="Danger.TButton",
+        IconButton(bottom, text="Stop receiver", icon="stop", style="Danger.TButton",
                    command=self.stop_receiver).pack(side="right")
-        ttk.Button(bottom, text="Listen", style="Primary.TButton",
+        IconButton(bottom, text="Listen", icon="play", ink=PALETTE["bg"], style="Primary.TButton",
                    command=lambda: self.start_listen(show_monitor=True)).pack(side="right", padx=(0, 7))
-        ttk.Button(bottom, text="Audio monitor",
+        IconButton(bottom, text="Audio monitor", icon="wave",
                    command=lambda: self.tabs.select(self.audio_tab)).pack(side="right", padx=(0, 7))
-        ttk.Button(bottom, text="Save favorite", command=self.save_current).pack(side="right", padx=(0, 7))
-        ttk.Button(bottom, textvariable=self.record_button_text, command=self.toggle_recording).pack(
+        IconButton(bottom, text="Save favorite", icon="star", command=self.save_current).pack(side="right", padx=(0, 7))
+        IconButton(bottom, textvariable=self.record_button_text, icons={"Record": "record", "Stop rec": "stop"}, command=self.toggle_recording).pack(
             side="right", padx=(0, 7))
         ttk.Label(footer, textvariable=self.status, style="Muted.TLabel", wraplength=1200).pack(
             fill="x", pady=(6, 0))
@@ -1238,13 +1253,14 @@ class Scanner:
                                values=("Auto", "Off", "8", "16", "24", "32", "48", "64", "90", "120"))
         squelch.pack(side="left")
         squelch.bind("<<ComboboxSelected>>", self.apply_audio_controls)
-        ttk.Button(control, text="Stop", style="Danger.TButton",
+        IconButton(control, text="Stop", icon="stop", style="Danger.TButton",
                    command=self.stop_receiver).pack(side="right")
-        ttk.Button(control, text="Listen", style="Primary.TButton", command=self.start_listen).pack(
+        IconButton(control, text="Listen", icon="play", ink=PALETTE["bg"], style="Primary.TButton", command=self.start_listen).pack(
             side="right", padx=(0, 7))
-        ttk.Button(control, textvariable=self.record_button_text,
+        IconButton(control, textvariable=self.record_button_text, icons={"Record": "record", "Stop rec": "stop"},
                    command=self.toggle_recording).pack(side="right", padx=(0, 7))
 
+        self.rf_display_controls(page)
         middle = ttk.Frame(page, style="Card.TFrame")
         middle.pack(fill="both", expand=True)
         spectrum = ttk.Frame(middle, style="Card.TFrame")
@@ -1291,8 +1307,8 @@ class Scanner:
         device.bind("<<ComboboxSelected>>", self.apply_audio_controls)
         controls = ttk.Frame(output, style="Card.TFrame")
         controls.pack(fill="x", pady=(0, 6))
-        ttk.Button(controls, textvariable=self.mute_text, command=self.toggle_mute).pack(side="left")
-        self.test_button = ttk.Button(controls, text="Test speaker", command=self.test_output)
+        IconButton(controls, textvariable=self.mute_text, icons={"Mute": "speaker", "Unmute": "muted"}, command=self.toggle_mute).pack(side="left")
+        self.test_button = IconButton(controls, text="Test speaker", icon="speaker", command=self.test_output)
         self.test_button.pack(side="right")
         volume_row = ttk.Frame(output, style="Card.TFrame")
         volume_row.pack(fill="x", pady=(6, 4))
@@ -1331,7 +1347,7 @@ class Scanner:
         eq_footer = ttk.Frame(output, style="Card.TFrame")
         eq_footer.pack(fill="x", pady=(6, 0))
         ttk.Label(eq_footer, text="Live · drag sliders for custom EQ", style="CardMuted.TLabel").pack(side="left")
-        ttk.Button(eq_footer, text="Reset", style="Small.TButton", command=self.reset_equalizer).pack(side="right")
+        IconButton(eq_footer, text="Reset", icon="refresh", style="Small.TButton", command=self.reset_equalizer).pack(side="right")
         ttk.Label(output, textvariable=self.squelch_detail, style="CardMuted.TLabel",
                   wraplength=270).pack(anchor="w", pady=(10, 0))
         self.draw_eq_curve()
@@ -1778,6 +1794,32 @@ class Scanner:
                            fill=p["accent"], width=1.6, smooth=True)
         canvas.create_text(right, top - 4, text="dB", anchor="e", fill=p["muted"], font=("Segoe UI", 7))
 
+    def rf_display_controls(self, parent):
+        row = ttk.Frame(parent, style="Card.TFrame")
+        row.pack(fill="x", pady=(0, 4))
+        ttk.Label(row, text="Live RF refresh", style="CardMuted.TLabel").pack(side="left", padx=(0, 6))
+        rate = ttk.Combobox(row, textvariable=self.rf_display, values=tuple(RF_DISPLAY_RATES),
+                            state="readonly", width=8)
+        rate.pack(side="left")
+        rate.bind("<<ComboboxSelected>>", self.change_rf_display)
+        ttk.Label(row, text="Applies to the RF spectrum and waterfall in Band scanner",
+                  style="CardMuted.TLabel").pack(side="left", padx=8)
+
+    def change_rf_display(self, _event=None):
+        self.rf_display_fps = RF_DISPLAY_RATES[self.rf_display.get()]
+        if self.rf_display_fps:
+            self.rf_waterfall.pack(fill="x", pady=(5, 0), after=self.chart)
+        else:
+            self.rf_waterfall.pack_forget()
+        self.draw_spectrum()
+        self.schedule_audio_save()
+
+    def rf_frames_per_second(self):
+        return self.rf_display_fps
+
+    def publish_rf(self, center, rate, offsets, powers):
+        self.events.put(("rf_iq", center, rate, offsets, powers))
+
     def schedule_audio_save(self):
         if self.audio_save_job is not None:
             self.window.after_cancel(self.audio_save_job)
@@ -1787,7 +1829,8 @@ class Scanner:
         self.audio_save_job = None
         self.profile.update(audio_volume=self.level, audio_output=self.output.get(),
                             audio_gain=self.rf_gain.get(), audio_squelch=self.squelch.get(),
-                            audio_filter=self.audio_filter.get(), audio_eq=list(self.eq_gains))
+                            audio_filter=self.audio_filter.get(), audio_eq=list(self.eq_gains),
+                            rf_display=self.rf_display.get())
         try:
             radio_profile.write_json(radio_profile.PROFILES, self.profile)
         except OSError as error:
@@ -1867,6 +1910,10 @@ class Scanner:
             return
         self.capture = receiver.Capture()
         self.state.set(label)
+        if label in ("WATERFALL", "SMART SCAN", "LIVE AUDIO", "VOICE SCAN"):
+            self.rf_no_iq = False
+            self.reset_rf_view()
+            self.draw_spectrum()
         self.audio_reading = None
         self.active_signal = None
         self.active_squelch = 0
@@ -1932,7 +1979,7 @@ class Scanner:
         return self.state.get() == "WATERFALL"
 
     def sync_waterfall_button(self):
-        self.waterfall_button_text.set("Stop live" if self.waterfall_active() else "Live waterfall")
+        self.waterfall_button_text.set("Stop live RF" if self.waterfall_active() else "Live RF spectrum and waterfall")
 
     def toggle_waterfall(self):
         if self.waterfall_active():
@@ -2021,7 +2068,8 @@ class Scanner:
             receiver.listen(executable, candidate.hz, band.mode, output, capture,
                             self.effective_volume, notify, squelch=0, quiet_timeout=1.5,
                             gain=gain, equalizer=lambda: self.equalizer_setting(),
-                            max_duration=12 if changed else 7)
+                            max_duration=12 if changed else 7,
+                            rf_notify=self.publish_rf, rf_fps=self.rf_frames_per_second)
             if capture.cancelled.is_set():
                 break
             heard = any(reading.peak_db > FLOOR_DB + 12 for reading in readings)
@@ -2034,7 +2082,7 @@ class Scanner:
             self.status.set(f"Check the scan settings. {error}")
             return
         self.rf_view.clear()
-        self.status.set(f"Live waterfall on {self.megahertz(band.start)}–{self.megahertz(band.stop)} MHz · "
+        self.status.set(f"Live RF on {self.megahertz(band.start)}–{self.megahertz(band.stop)} MHz · "
                         "streaming live sweeps")
         self.submit("WATERFALL", self.water_stream, band, threshold, stations,
                     self.quick_channels(band.label))
@@ -2053,7 +2101,13 @@ class Scanner:
         return [max(0.0, min(1.0, (value - floor + RF_FLOOR_OFFSET) / RF_WATERFALL_SPAN))
                 for value in powers]
 
-    def apply_spectrum(self, spectrum, append=False):
+    def reset_rf_view(self):
+        self.rf_scale = self.spectrum = self.rf_iq_at = None
+        self.rf_sweep = 0
+        self.signals = []
+        self.rf_view.clear()
+
+    def apply_spectrum(self, spectrum, sweep=0):
         if not isinstance(spectrum, dict):
             return
         start, stop = spectrum.get("start"), spectrum.get("stop")
@@ -2069,14 +2123,25 @@ class Scanner:
                         and math.isfinite(pair[1])):
                     clean.append([pair[0], pair[1]])
             spectrum = {**spectrum, "points": clean}
+            previous = self.spectrum
+            if sweep and previous and (start, stop) != (previous["start"], previous["stop"]):
+                self.rf_scale = None
+                self.rf_view.clear()
             self.spectrum = spectrum
             if clean:
                 powers = [value for _, value in clean]
-                if append:
-                    self.rf_view.add_row(self.rf_waterfall_row(powers))
+                self.rf_sweep = sweep
+                if sweep:
+                    if self.rf_scale is None:
+                        floor = statistics.median(powers)
+                        self.rf_scale = (floor - 15, max(floor + 55, max(powers) + 6))
+                    floor = self.rf_scale[0]
+                    self.rf_view.add_row([(power - floor) / (self.rf_scale[1] - floor) for power in powers])
                 else:
+                    self.rf_scale = None
                     self.rf_view.set_row(self.rf_waterfall_row(powers))
-        self.draw_spectrum()
+        if self.chart.winfo_viewable():
+            self.draw_spectrum()
 
     def scan(self, capture, band, threshold, stations, labels):
         previous = []
@@ -2139,7 +2204,8 @@ class Scanner:
                             output, capture, self.effective_volume,
                             lambda reading: self.events.put(("level", reading)),
                             squelch=squelch, gain=gain, equalizer=lambda: self.equalizer_setting(),
-                            recorder=recorder)
+                            recorder=recorder, rf_notify=self.publish_rf,
+                            rf_fps=self.rf_frames_per_second)
         finally:
             if recorder is not None:
                 recorder.close()
@@ -2288,6 +2354,7 @@ class Scanner:
             capture, self.effective_volume, lambda reading: self.events.put(("level", reading)),
             lambda channel, strength: self.events.put(("watch", channel, strength)),
             equalizer=lambda: self.equalizer_setting(),
+            rf_notify=self.publish_rf, rf_fps=self.rf_frames_per_second,
         )
 
     def show_activity(self):
@@ -2523,6 +2590,8 @@ class Scanner:
             stopped = capture.cancelled.is_set() if capture is not None else False
             self.capture = None
             self.state.set("READY")
+            if ended in ("WATERFALL", "SMART SCAN", "LIVE AUDIO", "VOICE SCAN"):
+                self.draw_spectrum()
             self.active_signal = None
             self.active_squelch = 0
             self.audio_reading = None
@@ -2575,23 +2644,39 @@ class Scanner:
                 self.audio_waterfall_at = now
                 self.push_audio_waterfall(self.audio_reading)
             redraw_audio = True
+        elif kind == "rf_iq":
+            _, center, rate, offsets, powers = message
+            if not rate:
+                self.rf_no_iq = True
+                self.draw_spectrum()
+            elif self.rf_display_fps:
+                self.rf_iq_at = time.monotonic()
+                self.signals = []
+                self.apply_spectrum({"start": center - rate / 2, "stop": center + rate / 2,
+                                     "label": f"Tuned RF · {rate // 1000} kS/s",
+                                     "points": [[center + offset, power] for offset, power in zip(offsets, powers)]},
+                                    sweep=self.rf_sweep + 1)
         elif kind == "waterfall":
             _, band, threshold, frequencies, powers, sweeps, signals = message
             if sweeps % 2 == 1:
                 self.show_hits(signals)
             else:
                 self.signals = signals
-            self.apply_spectrum({
-                "start": band.start, "stop": band.stop, "label": band.label, "mode": band.mode,
-                "points": [[round(hz), round(power, 2)] for hz, power in zip(frequencies, powers)],
-            }, append=True)
-            self.status.set(f"Live waterfall · sweep {sweeps} · {len(signals)} signals above "
+            if self.rf_display_fps:
+                self.rf_iq_at = None
+                self.apply_spectrum({
+                    "start": band.start, "stop": band.stop, "label": band.label, "mode": band.mode,
+                    "points": [[round(hz), round(power, 2)] for hz, power in zip(frequencies, powers)],
+                }, sweep=sweeps)
+            self.status.set(f"Live RF · sweep {sweeps} · {len(signals)} signals above "
                             f"+{threshold:g} dB")
         elif kind == "smart_sweep":
             _, band, threshold, skyline, signals, sweeps = message
             self.show_hits(signals)
-            self.apply_spectrum({"start": band.start, "stop": band.stop, "label": band.label,
-                                 "mode": band.mode, "points": skyline}, append=True)
+            if self.rf_display_fps:
+                self.rf_iq_at = None
+                self.apply_spectrum({"start": band.start, "stop": band.stop, "label": band.label,
+                                     "mode": band.mode, "points": skyline}, sweep=sweeps)
             self.status.set(f"Smart hunt · sweep {sweeps} · {len(signals)} signals above "
                             f"+{threshold:g} dB · ranking activity")
         elif kind == "smart_listen":
@@ -2669,16 +2754,38 @@ class Scanner:
         w, h = graph.winfo_width(), graph.winfo_height()
         if w < 50 or h < 50:
             return
-        graph.create_text(13, 11, anchor="nw", text="RF spectrum", fill=p["muted"], font=("Segoe UI", 9, "bold"))
-        if not self.spectrum or not self.spectrum.get("points"):
-            graph.create_text(w / 2, h / 2, text="Run a sweep to display the measured spectrum.",
+        graph.create_text(13, 9, anchor="nw", text="RF Spectrum", fill=p["text"], font=("Segoe UI", 10, "bold"))
+        state = self.state.get()
+        listening = state in ("LIVE AUDIO", "VOICE SCAN")
+        active = self.rf_display_fps and state in ("WATERFALL", "SMART SCAN", "LIVE AUDIO", "VOICE SCAN")
+        message = None
+        if not self.rf_display_fps:
+            badge, message = "OFF", "Choose a refresh rate to turn live RF back on."
+        elif self.rf_no_iq and listening:
+            badge, message = "AUDIO ONLY", "Install NumPy and SciPy to see RF while listening."
+        elif active:
+            if self.rf_iq_at is not None:
+                badge = "LIVE · Tuned RF" if time.monotonic() - self.rf_iq_at < 1.5 else "LAST LIVE FRAME"
+            else:
+                badge = f"LIVE · Sweep {self.rf_sweep}" if self.rf_sweep else "WAITING FOR RF…"
+        else:
+            badge = "LAST LIVE SWEEP" if self.rf_sweep else "SNAPSHOT" if self.spectrum else "IDLE"
+        graph.create_text(125, 11, anchor="nw", text=badge, tags="rf_state",
+                          fill=p["accent"] if active and not message else p["muted"], font=("Segoe UI", 9, "bold"))
+        if message or not self.spectrum or not self.spectrum.get("points"):
+            if message is None:
+                message = "Waiting for receiver data…" if active else "Listen or click the waveform icon to start live RF."
+            graph.create_text(w / 2, h / 2, text=message,
                               fill=p["muted"], font=("Segoe UI", 11))
             return
         lo, hi = self.spectrum["start"], self.spectrum["stop"]
         values = self.spectrum["points"]
-        ordered = sorted(value for _, value in values)
-        bottom, top = ordered[len(ordered) // 12] - 3, max(ordered) + 3
-        x0, x1, y0, y1 = 24, w - 24, 36, h - 26
+        if self.rf_scale is None:
+            ordered = sorted(value for _, value in values)
+            bottom, top = ordered[len(ordered) // 12] - 3, ordered[-1] + 3
+        else:
+            bottom, top = self.rf_scale
+        x0, x1, y0, y1 = 55, w - 33, 33, h - 24
         x_for = lambda f: x0 + (f - lo) / (hi - lo) * (x1 - x0)
         for tick in range(6):
             hz = lo + (hi - lo) * tick / 5
@@ -2688,17 +2795,20 @@ class Scanner:
         for tick in range(4):
             y = y0 + (y1 - y0) * tick / 3
             graph.create_line(x0, y, x1, y, fill=p["line"])
-        curve = [(x_for(hz), y1 - (max(bottom, value) - bottom) / (top - bottom) * (y1 - y0))
+            graph.create_text(x0 - 7, y, anchor="e", text=f"{top - (top - bottom) * tick / 3:.0f}",
+                              fill=p["muted"], font=("Segoe UI", 8))
+        curve = [(x_for(min(hi, max(lo, hz))),
+                  y1 - (min(top, max(bottom, value)) - bottom) / (top - bottom) * (y1 - y0))
                  for hz, value in values]
         if len(curve) >= 2:
             graph.create_polygon(curve[0][0], y1, *[v for point in curve for v in point],
                                  curve[-1][0], y1, fill="#153c4d", outline="")
-            graph.create_line(*[v for point in curve for v in point], fill=p["accent"], width=1.3)
+            graph.create_line(*[v for point in curve for v in point], fill=p["accent"], width=1.6, tags="rf_trace")
         for signal in self.signals[:8]:
             if lo <= signal.hz <= hi:
                 x = x_for(signal.hz)
                 graph.create_line(x, y0, x, y1, fill=p["blue"], dash=(2, 4))
-        graph.create_text(w - 12, 11, text=f'{self.spectrum["label"]} · MHz', anchor="ne",
+        graph.create_text(w - 12, 11, text=f'{self.spectrum["label"]} · MHz / dB (relative)', anchor="ne",
                           fill=p["muted"], font=("Segoe UI", 9))
 
     def refresh_aircraft(self):

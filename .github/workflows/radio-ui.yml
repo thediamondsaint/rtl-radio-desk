@@ -1,0 +1,19 @@
+name: Radio Desk UI
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  check-ui:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    defaults:
+      run:
+        working-directory: electron
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm test
+      - run: npm run pages:check
+      - run: node --check main.cjs && node --check renderer.js && node --check charts.js

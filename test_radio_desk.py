@@ -71,15 +71,66 @@ class PowerParsingTests(unittest.TestCase):
         self.assertIsNone(scanner.parse_power_row("date, time, 1, 2, 0, -40"))
 
     def test_rtl_power_arguments(self):
-        band = scanner.BANDS["FM broadcast"]
+        band = scanner.BANDS["FM broadcast (88–108 MHz)"]
         single = scanner.rtl_power_arguments(band, 5, single_shot=True)
         live = scanner.rtl_power_arguments(band, 1)
         self.assertIn("-1", single)
         self.assertNotIn("-1", live)
         self.assertEqual(single[-4:], ["-i", "5", "-1", "-"])
         self.assertEqual(live[-3:], ["-i", "1", "-"])
-        peak = scanner.rtl_power_arguments(scanner.BANDS["Airband voice"], 8, single_shot=True)
+        peak = scanner.rtl_power_arguments(scanner.BANDS["Airband voice (118–137 MHz)"], 8, single_shot=True)
         self.assertIn("-P", peak)
+
+    def test_band_catalogue_is_valid(self):
+        import band_plan
+        self.assertEqual(len(band_plan.BANDS), len(set(band_plan.BANDS)))
+        for name, band in band_plan.BANDS.items():
+            self.assertLess(band.start, band.stop, name)
+            self.assertIn(band.mode, scanner.MODES, name)
+            self.assertIn(band.category, band_plan.CATEGORIES, name)
+            self.assertTrue(band.description, name)
+            self.assertGreaterEqual(band.start, 500_000, name)
+            self.assertLessEqual(band.stop, 1_766_000_000, name)
+            self.assertGreaterEqual(band.bin_size, 100, name)
+            self.assertLess(band.bin_size, band.stop - band.start, name)
+        self.assertTrue(all(key in band_plan.CATEGORIES[1:] for key in ("Broadcast", "Shortwave & HF",
+                                                                          "Amateur radio", "Aviation")))
+        for category in band_plan.CATEGORIES:
+            if category != "All bands":
+                self.assertTrue(any(b.category == category for b in band_plan.BANDS.values()), category)
+        for label, plan in band_plan.CHANNEL_PLANS.items():
+            self.assertTrue(plan, label)
+            for hz, channel in plan.items():
+                self.assertIsInstance(hz, int)
+                self.assertTrue(channel, label)
+        self.assertEqual(len(band_plan.CHANNEL_PLANS["FRS"]), 22)
+        self.assertEqual(len(band_plan.CHANNEL_PLANS["CB"]), 40)
+        self.assertEqual(len(band_plan.CHANNEL_PLANS["PMR"]), 8)
+        self.assertEqual(len(band_plan.CHANNEL_PLANS["MURS"]), 5)
+        self.assertEqual(band_plan.CHANNEL_PLANS["CB"][27_185_000], "CB 19 · highway")
+        self.assertEqual(len(band_plan.bands_for_category("All bands")), len(band_plan.BANDS))
+        self.assertEqual(band_plan.bands_for_category("Custom"), ("Custom range",))
+        self.assertEqual(band_plan.band_for_label("FM"), "FM broadcast (88–108 MHz)")
+        self.assertEqual(band_plan.band_for_label("Shortwave"), "Shortwave · full sweep (3–30 MHz)")
+        self.assertIsNone(band_plan.band_for_label("not-a-real-label"))
+        for label, plan in band_plan.CHANNEL_PLANS.items():
+            band = next((b for b in band_plan.BANDS.values() if b.label == label), None)
+            if band is None or band.label == "Shortwave":
+                continue
+            for hz in plan:
+                self.assertTrue(band.start <= hz <= band.stop, f"{label} shortcut {hz} outside band")
+
+    def test_quick_channel_precedence(self):
+        class Dummy:
+            local = {"quick": {"FM": {"88500000": "Local station"},
+                               "Weather": {"162400000": "Local WX"}}}
+        self.assertEqual(scanner.Scanner.quick_channels(Dummy(), "FM"),
+                         {88_500_000: "Local station"})
+        self.assertEqual(scanner.Scanner.quick_channels(Dummy(), "Weather"),
+                         {162_400_000: "Local WX"})
+        self.assertEqual(len(scanner.Scanner.quick_channels(Dummy(), "CB")), 40)
+        self.assertEqual(len(scanner.Scanner.quick_channels(Dummy(), "FRS")), 22)
+        self.assertEqual(scanner.Scanner.quick_channels(Dummy(), "MURS")[151_820_000], "MURS 1 (151.820)")
 
 
 class WaterfallTests(unittest.TestCase):

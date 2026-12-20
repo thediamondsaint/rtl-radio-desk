@@ -1,6 +1,8 @@
 # Radio Desk
 
-A Windows receive dashboard for an RTL-SDR dongle. Sweep a band, listen to a frequency, follow aircraft with ADS-B, and save results as SDR++ bookmarks.
+A Windows receive dashboard for an RTL-SDR dongle. Sweep any of 40 curated radio bands, listen with a real equalizer, follow aircraft with ADS-B, and save results as SDR++ bookmarks.
+
+**Project page with screenshots and a full feature tour:** https://thediamondsaint.github.io/rtl-radio-desk/
 
 ## First run
 
@@ -14,7 +16,7 @@ The tuner can serve one receiver application at a time. Stop playback in other r
 
 | View | Functions |
 | --- | --- |
-| Band scanner | FM, medium-wave AM, aviation voice, NOAA weather, shortwave, marine, amateur, and custom sweeps. View the measured spectrum and a scrolling **Live waterfall**, rank signals, and save results. |
+| Band scanner | Choose a **category** (Broadcast, Shortwave & HF, Amateur radio, Aviation, Marine, Weather & space, Public safety & business, Consumer radios, Data & remote control, Custom) to filter the band list, then pick from **40 built-in bands** — FM/AM/VHF TV, full shortwave and 49/41/31/25/19/16/13 m meter bands, CB 11 m, 10 m/6 m/2 m/1.25 m/70 cm/33 cm/23 cm amateur, civil airband, VOR/ILS, UHF military air, ADS-B, marine VHF/AIS, NOAA weather, weather-satellite APT, 21 cm hydrogen line, VHF/UHF/800 MHz public safety, FRS/GMRS, MURS, PMR446, 315/433/868/915 MHz ISM/remotes, paging and a Custom range. Each band shows its range, mode, bin size, threshold and a tuning hint, plus built-in **shortcut channels** (CB 1–40, 22 FRS/GMRS, marine, ham calling, WX, time signals and more). View the measured spectrum and a scrolling **Live waterfall**, rank signals, and save results. |
 | Nearby FM | Find licensed FM transmitters within the ZIP-centered radius and compare their frequencies with your own scans. Shared frequencies require over-the-air identification. |
 | Audio monitor | Tune by frequency or step size, select gain and squelch, and watch a live audio spectrum with an audio waterfall, input and output meters. Adjust volume, mute, pick a **graphic 8-band equalizer** preset or drag custom sliders (changes apply live), or play a test tone on the selected speaker. Save favorites from the bottom tuning dock. |
 | Aircraft radar | Receive 1090 MHz ADS-B identities, altitude, ground speed, and track. Plot paired position fixes, labeled local estimates, and short aircraft trails. |
@@ -25,7 +27,7 @@ AM broadcast and shortwave need a dongle and antenna with a usable HF path. Rece
 
 The bottom tuning dock is available on every view: step and type a frequency, change mode, adjust volume, mute, start or stop listening, and jump to the Audio monitor. **Ctrl+Enter** starts listening and **Ctrl+M** toggles mute.
 
-Run `python -m unittest test_radio_desk` for the audio equalizer, response-curve, waterfall color/rendering and rtl_power parsing checks.
+Run `python -m unittest test_radio_desk` for 14 checks covering the audio equalizer, response curve, waterfall color/rendering, rtl_power parsing and the band catalogue/channel plans.
 
 ## Optional open-source tools
 

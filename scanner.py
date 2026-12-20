@@ -25,6 +25,7 @@ import receiver
 import setup_tools
 from audio_monitor import (BAND_CENTERS, CUSTOM_FILTER, FILTERS, FILTER_GAINS, FLOOR_DB, GAIN_LIMIT,
                             band_label, equalizer_response, quantize_gain, resolve_equalizer)
+from band_plan import BANDS, CATEGORIES, CHANNEL_PLANS, Band, band_for_label, bands_for_category
 
 
 RESULTS = radio_profile.DATA_HOME / "Scans"
@@ -38,35 +39,8 @@ EQ_CURVE_FREQUENCIES = tuple(50 * (9000 / 50) ** (step / 96) for step in range(9
 RF_FLOOR_OFFSET = 12
 RF_WATERFALL_SPAN = 38
 AUDIO_WATERFALL_SPAN = 84
-FM_CHANNELS = range(88_100_000, 108_000_000, 200_000)
-AM_CHANNELS = range(530_000, 1_711_000, 10_000)
-AIR_CHANNELS = range(118_000_000, 137_000_000, 25_000)
-WEATHER_CHANNELS = range(162_400_000, 162_551_000, 25_000)
-
-
-@dataclass(frozen=True)
-class Band:
-    label: str
-    start: int
-    stop: int
-    mode: str
-    bin_size: int
-    threshold: int
-    channels: range | None = None
-    peak: bool = False
-
-
-BANDS = {
-    "FM broadcast": Band("FM", 88_000_000, 108_000_000, "WFM", 25_000, 7, FM_CHANNELS),
-    "AM broadcast": Band("AM", 520_000, 1_730_000, "AM", 1000, 11, AM_CHANNELS),
-    "Airband voice": Band("Airband", 117_987_500, 137_000_000, "AM", 3200, 11, AIR_CHANNELS, True),
-    "NOAA weather": Band("Weather", 162_375_000, 162_575_000, "NFM", 3200, 8, WEATHER_CHANNELS),
-    "2 m amateur": Band("2m", 144_000_000, 148_000_000, "NFM", 5000, 10, peak=True),
-    "70 cm amateur": Band("70cm", 420_000_000, 450_000_000, "NFM", 5000, 10, peak=True),
-    "Marine VHF": Band("Marine", 156_000_000, 162_025_000, "NFM", 5000, 10, peak=True),
-    "Shortwave": Band("Shortwave", 3_000_000, 22_000_000, "AM", 2500, 10),
-    "Custom": Band("Custom", 144_000_000, 148_000_000, "NFM", 5000, 8),
-}
+CHANNEL_WINDOWS = {"FM": (65_000, 900_000), "AM": (950, 9000),
+                   "Airband": (5500, 20_000), "Weather": (5200, 20_000)}
 
 
 def configure_paths(profile):
@@ -312,10 +286,8 @@ def find_signals(frequencies, powers, threshold, band, stations, labels=None):
         calls_by_frequency = {}
         for station in stations:
             calls_by_frequency.setdefault(station["frequency_hz"], []).append(station["call"])
-        width, neighborhood = {
-            "FM": (65_000, 900_000), "AM": (950, 9000),
-            "Airband": (5500, 20_000), "Weather": (5200, 20_000),
-        }[band.label]
+        width, neighborhood = CHANNEL_WINDOWS.get(band.label, (max(band.bin_size * 2, 5000),
+                                                               max(band.bin_size * 8, 20_000)))
         for hz in band.channels:
             left = bisect.bisect_left(frequencies, hz - width)
             right = bisect.bisect_right(frequencies, hz + width)
@@ -638,7 +610,10 @@ class Scanner:
         self.active_signal = None
         self.active_squelch = 0
         self.radius = tk.StringVar(value=str(profile["radius"]))
-        self.band = tk.StringVar(value="FM broadcast")
+        self.band_category = tk.StringVar(value="All bands")
+        self.band = tk.StringVar(value="FM broadcast (88–108 MHz)")
+        self.band_info = None
+        self.band_selector = None
         self.start = tk.StringVar(value="144")
         self.stop = tk.StringVar(value="148")
         self.mode = tk.StringVar(value="NFM")
@@ -797,11 +772,15 @@ class Scanner:
         self.build_audio(audio)
 
         controls = ttk.Frame(explore, style="Card.TFrame")
-        controls.pack(fill="x", pady=(0, 12))
-        selector = ttk.Combobox(controls, values=tuple(BANDS), textvariable=self.band,
-                                state="readonly", width=16)
-        selector.pack(side="left")
-        selector.bind("<<ComboboxSelected>>", self.change_band)
+        controls.pack(fill="x", pady=(0, 8))
+        category = ttk.Combobox(controls, values=CATEGORIES, textvariable=self.band_category,
+                                state="readonly", width=20)
+        category.pack(side="left", padx=(0, 7))
+        category.bind("<<ComboboxSelected>>", self.change_category)
+        self.band_selector = ttk.Combobox(controls, values=tuple(BANDS), textvariable=self.band,
+                                          state="readonly", width=42)
+        self.band_selector.pack(side="left")
+        self.band_selector.bind("<<ComboboxSelected>>", self.change_band)
         self.custom = ttk.Frame(controls, style="Card.TFrame")
         self.custom.pack(side="left", padx=10)
         for title, var in (("From MHz", self.start), ("To MHz", self.stop)):
@@ -817,6 +796,8 @@ class Scanner:
                    command=self.toggle_waterfall).pack(side="right", padx=(0, 7))
         ttk.Entry(controls, textvariable=self.threshold, width=5).pack(side="right", padx=8)
         ttk.Label(controls, text="Min. dB", style="CardMuted.TLabel").pack(side="right")
+        self.band_info = ttk.Label(explore, style="CardMuted.TLabel", wraplength=1200)
+        self.band_info.pack(anchor="w", pady=(0, 8))
 
         visual = ttk.Frame(explore, style="Card.TFrame")
         visual.pack(fill="x", pady=(0, 10))
@@ -1130,15 +1111,36 @@ class Scanner:
     def megahertz(hz):
         return f"{hz / 1e6:.6f}".rstrip("0").rstrip(".")
 
+    def filtered_bands(self, category=None):
+        return bands_for_category(category or self.band_category.get())
+
+    def change_category(self, _event=None):
+        choices = self.filtered_bands()
+        if self.band_selector is not None:
+            self.band_selector.configure(values=choices)
+        if choices and self.band.get() not in choices:
+            self.band.set(choices[0])
+        self.change_band()
+
     def change_band(self, _event=None):
         band = BANDS[self.band.get()]
+        if self.band_category.get() not in ("All bands", band.category):
+            self.band_category.set(band.category)
+            if self.band_selector is not None:
+                self.band_selector.configure(values=self.filtered_bands())
         if band.label == "Custom":
             self.band_range.pack_forget()
-            self.custom.pack(side="left", after=self.custom.master.winfo_children()[0], padx=10)
+            if self.band_selector is not None:
+                self.custom.pack(side="left", after=self.band_selector, padx=10)
+            else:
+                self.custom.pack(side="left", padx=10)
         else:
             self.custom.pack_forget()
             self.band_range.configure(text=f"{self.megahertz(band.start)}–{self.megahertz(band.stop)} MHz · {band.mode}")
-            self.band_range.pack(side="left", after=self.custom.master.winfo_children()[0], padx=12)
+            if self.band_selector is not None:
+                self.band_range.pack(side="left", after=self.band_selector, padx=12)
+            else:
+                self.band_range.pack(side="left", padx=12)
         self.threshold.set(str(band.threshold))
         channels = self.quick_channels(band.label)
         if band.label == "FM" and not channels:
@@ -1147,6 +1149,9 @@ class Scanner:
         self.fill(self.quick, [((self.megahertz(hz), name), Signal(hz, None, band.mode, name))
                                for hz, name in channels.items()])
         self.quick_source.state(["!disabled"] if channels else ["disabled"])
+        if self.band_info is not None:
+            suffix = f"  ·  {len(channels)} shortcut channels" if channels else ""
+            self.band_info.configure(text=band.description + suffix)
 
     def open_source(self):
         band = BANDS[self.band.get()]
@@ -1178,6 +1183,9 @@ class Scanner:
         channels = self.local["quick"].get(label)
         if channels:
             return {int(hz): name for hz, name in channels.items()}
+        plan = CHANNEL_PLANS.get(label)
+        if plan:
+            return dict(plan)
         if label == "Weather":
             return {channel.hz: channel.name for channel in public_safety.WEATHER}
         return {}
@@ -1254,8 +1262,8 @@ class Scanner:
             if path.exists():
                 self.apply_spectrum(json.loads(path.read_text(encoding="utf-8")))
                 label = self.spectrum.get("label")
-                name = next((key for key, band in BANDS.items() if band.label == label), None)
-                if name and name != "Custom" and name != self.band.get():
+                name = band_for_label(label)
+                if name and BANDS[name].label != "Custom" and name != self.band.get():
                     self.band.set(name)
                     self.change_band()
         except (OSError, ValueError, KeyError):

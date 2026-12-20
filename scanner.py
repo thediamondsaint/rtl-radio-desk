@@ -13,6 +13,7 @@ import threading
 import time
 import tkinter as tk
 import webbrowser
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -22,7 +23,7 @@ import public_safety
 import radio_profile
 import receiver
 import setup_tools
-from audio_monitor import BAND_CENTERS, FILTERS, FLOOR_DB
+from audio_monitor import (BAND_CENTERS, FILTERS, FILTER_GAINS, FLOOR_DB, GAIN_LIMIT, gains_for)
 
 
 RESULTS = radio_profile.DATA_HOME / "Scans"
@@ -217,6 +218,82 @@ def rtl_spectrum(band, cancelled):
     return frequencies, [bins[hz] for hz in frequencies]
 
 
+def stream_waterfall(band, capture, notify, width=480):
+    """Continuously sweep a band with rtl_power and emit a column per frequency."""
+    if not RTL_POWER.is_file():
+        raise FileNotFoundError(f"rtl_power.exe was not found at {RTL_POWER}")
+    start, stop = band.start, band.stop
+    args = [str(RTL_POWER), "-f", f"{start}:{stop}:{band.bin_size}", "-g", "32.8",
+            "-w", "hann-poisson", "-c", "35%", "-i", "1", "-"]
+    if band.peak:
+        args.insert(-1, "-P")
+    pending = {}
+    last_low = None
+    sweeps = 0
+    with tempfile.TemporaryFile() as log, subprocess.Popen(
+        args, cwd=RTL_POWER.parent, stdout=subprocess.PIPE, stderr=log,
+        text=True, errors="replace", bufsize=1, creationflags=subprocess.CREATE_NO_WINDOW,
+    ) as sweep:
+        capture.attach(sweep)
+        try:
+            for line in sweep.stdout:
+                if capture.cancelled.is_set():
+                    break
+                line = line.strip().lstrip("\ufeff")
+                if not line:
+                    continue
+                row = next(csv.reader(io.StringIO(line)), None)
+                if not row or len(row) < 7:
+                    continue
+                try:
+                    low, high, step = map(float, row[2:5])
+                    powers = [float(value) for value in row[6:] if value.strip()]
+                except ValueError:
+                    continue
+                if not math.isfinite(step) or step <= 0 or not powers:
+                    continue
+                if pending and last_low is not None and low <= last_low + step * 0.5:
+                    sweeps += 1
+                    if _emit_waterfall(pending, width, start, stop, sweeps, notify):
+                        pending = {}
+                last_low = low
+                for index, power in enumerate(powers):
+                    if not math.isfinite(power):
+                        continue
+                    hz = low + index * step
+                    if hz < start or hz > stop:
+                        continue
+                    column = min(width - 1, int((hz - start) / (stop - start) * width))
+                    previous = pending.get(column)
+                    if previous is None or power > previous:
+                        pending[column] = power
+            if pending and not capture.cancelled.is_set():
+                sweeps += 1
+                _emit_waterfall(pending, width, start, stop, sweeps, notify)
+        finally:
+            if sweep.poll() is None:
+                sweep.terminate()
+    if not sweeps and not capture.cancelled.is_set():
+        log.seek(0)
+        output = log.read().decode("utf-8", errors="replace")
+        if any(term in output for term in ("usb_claim_interface", "Failed to open rtlsdr", "Resource busy")):
+            raise RuntimeError("The dongle is busy or unavailable. Stop playback in SDR++ or SDRTrunk.")
+        lines = [line.strip() for line in output.splitlines() if line.strip()]
+        raise RuntimeError(lines[-1] if lines else "No waterfall data returned. Check the dongle.")
+
+
+def _emit_waterfall(pending, width, start, stop, sweeps, notify):
+    columns = [pending.get(index) for index in range(width)]
+    known = [value for value in columns if value is not None]
+    if not known:
+        return False
+    floor = statistics.median(known)
+    columns = [value if value is not None else floor for value in columns]
+    frequencies = [start + (index + 0.5) * (stop - start) / width for index in range(width)]
+    notify(frequencies, columns, sweeps)
+    return True
+
+
 def find_signals(frequencies, powers, threshold, band, stations, labels=None):
     found = []
     labels = labels or {}
@@ -346,7 +423,178 @@ PALETTE = {
     "bg": "#091321", "panel": "#111f31", "field": "#172a40",
     "line": "#273e56", "text": "#e8f2fa", "muted": "#9cb2c6",
     "accent": "#50e0ba", "blue": "#6bb8ff", "secondary": "#182d43",
+    "panel_alt": "#0e1c2e", "grid": "#1a2d42", "warning": "#f5c542", "danger": "#ff6f61",
 }
+
+WATERFALL_STOPS = (
+    (0.00, (4, 10, 24)), (0.18, (10, 32, 84)), (0.34, (16, 84, 164)),
+    (0.50, (24, 168, 204)), (0.64, (72, 216, 132)), (0.78, (238, 214, 74)),
+    (0.90, (255, 88, 44)), (1.00, (255, 255, 255)),
+)
+
+
+def _waterfall_lut():
+    table = []
+    for index in range(256):
+        level = index / 255
+        for start, color in WATERFALL_STOPS:
+            end, following = next(((limit, rgb) for limit, rgb in WATERFALL_STOPS if limit >= level), (1, color))
+            if level <= end:
+                if start == end:
+                    table.append(color)
+                else:
+                    mix = (level - start) / (end - start)
+                    table.append(tuple(round(a + (b - a) * mix) for a, b in zip(color, following)))
+                break
+    return table
+
+
+WATERFALL_LUT = _waterfall_lut()
+
+
+def waterfall_ppm(rows, width, height, background=(9, 19, 33)):
+    """Render stacked intensity rows (oldest first, 0..1) as a P6 PPM image."""
+    width, height = max(1, width), max(1, height)
+    body = bytearray(bytes(background) * (width * height))
+    rows = list(rows)[-height:]
+    first_y = height - len(rows)
+    lut = WATERFALL_LUT
+    for offset, row in enumerate(rows):
+        y = first_y + offset
+        count = len(row)
+        if not count:
+            continue
+        base = y * width * 3
+        for x in range(width):
+            value = row[min(count - 1, x * count // width)]
+            color = lut[0 if value <= 0 else 255 if value >= 1 else int(value * 255)]
+            position = base + x * 3
+            body[position] = color[0]
+            body[position + 1] = color[1]
+            body[position + 2] = color[2]
+    return f"P6\n{width} {height}\n255\n".encode() + bytes(body)
+
+
+class WaterfallView:
+    """Canvas that shows the newest waterfall row at the bottom and scrolls history upward."""
+
+    def __init__(self, canvas, empty_text="", max_rows=240):
+        self.canvas = canvas
+        self.empty_text = empty_text
+        self.rows = deque(maxlen=max_rows)
+        self.photo = None
+        self.item = None
+        self.empty_item = None
+        self.background = PALETTE["bg"]
+        self.canvas.bind("<Configure>", self.redraw, add="+")
+
+    def add_row(self, values):
+        self.rows.append([max(0.0, min(1.0, float(value))) for value in values])
+        self.redraw()
+
+    def set_row(self, values):
+        self.rows.clear()
+        self.rows.append([max(0.0, min(1.0, float(value))) for value in values])
+        self.redraw()
+
+    def clear(self):
+        self.rows.clear()
+        if self.item is not None:
+            self.canvas.delete(self.item)
+            self.item = None
+        self.redraw()
+
+    def redraw(self, _event=None):
+        width, height = self.canvas.winfo_width(), self.canvas.winfo_height()
+        if width < 12 or height < 12:
+            return
+        if not self.rows:
+            if self.item is not None:
+                self.canvas.delete(self.item)
+                self.item = None
+            if self.empty_item is None:
+                self.empty_item = self.canvas.create_text(
+                    width / 2, height / 2, text=self.empty_text, fill=PALETTE["muted"],
+                    font=("Segoe UI", 10))
+            else:
+                self.canvas.itemconfigure(self.empty_item, text=self.empty_text)
+            self.canvas.coords(self.empty_item, width / 2, height / 2)
+            return
+        if self.empty_item is not None:
+            self.canvas.delete(self.empty_item)
+            self.empty_item = None
+        data = waterfall_ppm(self.rows, width, height)
+        self.photo = tk.PhotoImage(data=data)
+        if self.item is None:
+            self.item = self.canvas.create_image(0, 0, anchor="nw", image=self.photo)
+        else:
+            self.canvas.itemconfigure(self.item, image=self.photo)
+
+    def level_row(self, columns, low, high, count=0):
+        span = max(high - low, 1e-6)
+        values = [(value - low) / span for value in columns]
+        if count and count > 1:
+            values = values[-count:]
+        return values
+
+
+class EqSlider(tk.Canvas):
+    """Compact vertical equalizer slider drawn on a canvas."""
+
+    def __init__(self, parent, value, command, height=82):
+        super().__init__(parent, width=26, height=height, background=PALETTE["panel"],
+                         highlightthickness=0, cursor="hand2")
+        self.value = float(value)
+        self.command = command
+        self.bind("<Button-1>", self._press)
+        self.bind("<B1-Motion>", self._drag)
+        self.bind("<MouseWheel>", self._wheel)
+        self.bind("<Configure>", lambda _event: self.redraw())
+        self.redraw()
+
+    def _press(self, event):
+        self._from_y(event.y)
+
+    def _drag(self, event):
+        self._from_y(event.y)
+
+    def _wheel(self, event):
+        self.set_value(self.value + (0.5 if event.delta > 0 else -0.5), notify=True)
+
+    def _from_y(self, y):
+        height = self.winfo_height()
+        top, bottom = 9, height - 8
+        fraction = max(0.0, min(1.0, 1 - (y - top) / max(1, bottom - top)))
+        self.set_value(-GAIN_LIMIT + fraction * 2 * GAIN_LIMIT, notify=True)
+
+    def set(self, value):
+        self.value = max(-GAIN_LIMIT, min(GAIN_LIMIT, float(value)))
+        self.redraw()
+
+    def set_value(self, value, notify=False):
+        value = round(max(-GAIN_LIMIT, min(GAIN_LIMIT, float(value))) * 2) / 2
+        if notify and self.command is not None:
+            self.command(value)
+        if value != self.value or not notify:
+            self.value = value
+            self.redraw()
+
+    def redraw(self):
+        self.delete("all")
+        width = self.winfo_width() or 26
+        height = self.winfo_height() or 82
+        p = PALETTE
+        centre = width / 2
+        top, bottom = 9, height - 8
+        zero = top + (GAIN_LIMIT - 0) / (2 * GAIN_LIMIT) * (bottom - top)
+        value_y = top + (GAIN_LIMIT - self.value) / (2 * GAIN_LIMIT) * (bottom - top)
+        self.create_line(centre, top, centre, bottom, fill=p["field"], width=5, capstyle="round")
+        self.create_line(centre - 8, zero, centre + 8, zero, fill=p["line"])
+        if abs(self.value) > 0.01:
+            self.create_line(centre, zero, centre, value_y, fill=p["accent"], width=5, capstyle="round")
+        handle = p["accent"] if abs(self.value) > 0.01 else p["text"]
+        self.create_oval(centre - 7, value_y - 7, centre + 7, value_y + 7,
+                         fill=handle, outline=p["bg"], width=2)
 
 
 class Scanner:
@@ -366,7 +614,6 @@ class Scanner:
         self.rows = {}
         self.level = min(1.0, max(0.0, float(profile.get("audio_volume", 0.70))))
         self.muted = False
-        self.filter_setting = "Flat"
         self.audio_reading = None
         self.audio_read_at = 0.0
         self.audio_started_at = 0.0
@@ -379,7 +626,7 @@ class Scanner:
         self.stop = tk.StringVar(value="148")
         self.mode = tk.StringVar(value="NFM")
         self.threshold = tk.StringVar(value="7")
-        self.frequency = tk.StringVar(value=str(profile.get("initial_frequency", "")))
+        self.frequency = tk.StringVar(value=str(profile.get("initial_frequency") or "98.5"))
         self.listen_mode = tk.StringVar(value="WFM")
         self.devices = receiver.audio_devices()
         realtek = next((name for name in self.devices if "realtek" in name.lower()), "Windows default")
@@ -389,7 +636,26 @@ class Scanner:
         self.squelch = tk.StringVar(value=profile.get("audio_squelch", "Auto"))
         self.step = tk.StringVar(value="Auto")
         self.audio_filter = tk.StringVar(value=profile.get("audio_filter", "Flat"))
-        self.filter_setting = self.audio_filter.get() if self.audio_filter.get() in FILTERS else "Flat"
+        preset = self.audio_filter.get() if self.audio_filter.get() in FILTERS else "Flat"
+        stored_gains = profile.get("audio_eq")
+        if (isinstance(stored_gains, list) and len(stored_gains) == len(BAND_CENTERS)
+                and all(isinstance(value, (int, float)) for value in stored_gains)):
+            self.eq_gains = [max(-GAIN_LIMIT, min(GAIN_LIMIT, float(value))) for value in stored_gains]
+            if self.eq_gains != list(FILTER_GAINS.get(preset, FILTER_GAINS["Flat"])):
+                preset = "Custom"
+        else:
+            self.eq_gains = [float(value) for value in gains_for(preset)]
+        self.audio_filter.set(preset)
+        self.eq_updating = False
+        self.eq_sliders = []
+        self.eq_labels = [tk.StringVar(value=(f"{value:+.1f}".rstrip("0").rstrip(".")
+                                               if abs(value) >= 0.05 else "0")) for value in self.eq_gains]
+        self.waterfall_live = False
+        self.waterfall_sweeps = 0
+        self.waterfall_button_text = tk.StringVar(value="Live waterfall")
+        self.audio_waterfall_at = 0.0
+        self.rf_view = None
+        self.audio_view = None
         self.volume_control = tk.DoubleVar(value=self.level)
         self.volume_text = tk.StringVar(value=f"{self.level:.0%}")
         self.mute_text = tk.StringVar(value="Mute")
@@ -426,45 +692,64 @@ class Scanner:
         p = PALETTE
         self.window.title("Radio Desk · RTL-SDR")
         self.window.configure(background=p["bg"])
-        self.window.geometry("1280x790")
-        self.window.minsize(980, 700)
+        self.window.geometry("1340x860")
+        self.window.minsize(1120, 780)
         self.window.protocol("WM_DELETE_WINDOW", self.close)
         style = ttk.Style(self.window)
         style.theme_use("clam")
         style.configure(".", font=("Segoe UI", 10), background=p["bg"], foreground=p["text"])
         style.configure("TFrame", background=p["bg"])
         style.configure("Card.TFrame", background=p["panel"])
+        style.configure("Dock.TFrame", background=p["panel_alt"])
         style.configure("TLabel", background=p["bg"], foreground=p["text"])
         style.configure("Card.TLabel", background=p["panel"], foreground=p["text"])
         style.configure("Muted.TLabel", foreground=p["muted"])
         style.configure("CardMuted.TLabel", background=p["panel"], foreground=p["muted"])
+        style.configure("DockMuted.TLabel", background=p["panel_alt"], foreground=p["muted"])
+        style.configure("Dock.TLabel", background=p["panel_alt"], foreground=p["text"])
         style.configure("Heading.TLabel", font=("Segoe UI", 11, "bold"), background=p["panel"])
+        style.configure("Eyebrow.TLabel", font=("Segoe UI", 8, "bold"), foreground=p["muted"],
+                        background=p["panel"])
+        style.configure("DockEyebrow.TLabel", font=("Segoe UI", 8, "bold"), foreground=p["accent"],
+                        background=p["panel_alt"])
         style.configure("AudioTitle.TLabel", font=("Segoe UI", 19, "bold"), background=p["panel"])
-        style.configure("Title.TLabel", font=("Segoe UI", 25, "bold"))
+        style.configure("Title.TLabel", font=("Segoe UI", 23, "bold"))
         style.configure("State.TLabel", background=p["secondary"], foreground=p["accent"],
                         padding=(13, 7), font=("Segoe UI", 9, "bold"))
         style.configure("TButton", padding=(10, 6), background=p["secondary"],
                         foreground=p["text"], bordercolor=p["line"], lightcolor=p["secondary"],
                         darkcolor=p["secondary"], relief="flat")
-        style.map("TButton", background=[("active", p["line"])])
+        style.map("TButton", background=[("active", p["line"])],
+                  bordercolor=[("focus", p["accent"])])
+        style.configure("Small.TButton", padding=(6, 4), font=("Segoe UI", 10))
         style.configure("Primary.TButton", foreground=p["bg"], background=p["accent"],
                         bordercolor=p["accent"], lightcolor=p["accent"], darkcolor=p["accent"],
                         font=("Segoe UI", 10, "bold"))
         style.map("Primary.TButton", background=[("active", "#90f5d8")])
+        style.configure("Danger.TButton", foreground=p["text"], background="#2a2333",
+                        bordercolor="#4a3340", lightcolor="#2a2333", darkcolor="#2a2333")
+        style.map("Danger.TButton", background=[("active", "#3d2d42")])
         for item in ("TEntry", "TCombobox", "TSpinbox"):
             style.configure(item, fieldbackground=p["field"], background=p["secondary"],
                             foreground=p["text"], bordercolor=p["line"], arrowcolor=p["text"],
                             insertcolor=p["text"], padding=5)
             style.map(item, fieldbackground=[("readonly", p["field"])],
                       foreground=[("readonly", p["text"])], selectbackground=[("readonly", p["field"])],
-                      selectforeground=[("readonly", p["text"])])
+                      selectforeground=[("readonly", p["text"])],
+                      bordercolor=[("focus", p["accent"])])
+        style.configure("Tune.TEntry", font=("Segoe UI", 13, "bold"), padding=(8, 2),
+                        fieldbackground=p["field"], foreground=p["text"], bordercolor=p["line"],
+                        insertcolor=p["text"])
+        style.map("Tune.TEntry", bordercolor=[("focus", p["accent"])])
         self.window.option_add("*TCombobox*Listbox.background", p["field"])
         self.window.option_add("*TCombobox*Listbox.foreground", p["text"])
         self.window.option_add("*TCombobox*Listbox.selectBackground", p["line"])
         style.configure("TNotebook", background=p["bg"], borderwidth=0)
-        style.configure("TNotebook.Tab", padding=(17, 7), background=p["bg"], foreground=p["muted"])
+        style.configure("TNotebook.Tab", padding=(18, 6), background=p["bg"], foreground=p["muted"],
+                        font=("Segoe UI", 10))
         style.map("TNotebook.Tab", background=[("selected", p["panel"])],
-                  foreground=[("selected", p["accent"])])
+                  foreground=[("selected", p["accent"])],
+                  font=[("selected", ("Segoe UI", 10, "bold"))])
         style.configure("Treeview", background=p["panel"], fieldbackground=p["panel"],
                         foreground=p["text"], rowheight=28, borderwidth=0)
         style.configure("Treeview.Heading", background=p["secondary"], foreground=p["muted"],
@@ -472,24 +757,35 @@ class Scanner:
         style.map("Treeview", background=[("selected", "#245471")])
         style.configure("Horizontal.TProgressbar", background=p["accent"], troughcolor=p["field"],
                         bordercolor=p["field"], lightcolor=p["accent"], darkcolor=p["accent"])
-        style.configure("Horizontal.TScale", background=p["panel"], troughcolor=p["field"])
+        style.configure("Input.Horizontal.TProgressbar", background=p["blue"], troughcolor=p["field"],
+                        bordercolor=p["field"], lightcolor=p["blue"], darkcolor=p["blue"])
+        for scale in ("Horizontal.TScale", "Vertical.TScale"):
+            style.configure(scale, background=p["panel"], troughcolor=p["field"],
+                            bordercolor=p["line"], lightcolor=p["accent"], darkcolor=p["line"])
+            style.map(scale, background=[("active", p["panel"])])
+        style.configure("TSeparator", background=p["line"])
+        self.window.bind("<Control-m>", lambda _event: self.toggle_mute())
+        self.window.bind("<Control-Return>", lambda _event: self.start_listen())
 
     def build(self):
-        body = ttk.Frame(self.window, padding=(22, 14))
+        body = ttk.Frame(self.window, padding=(22, 8))
         body.pack(fill="both", expand=True)
         header = ttk.Frame(body)
-        header.pack(fill="x", pady=(0, 14))
+        header.pack(fill="x", pady=(0, 7))
         ttk.Label(header, text="Radio Desk", style="Title.TLabel").pack(side="left")
         self.location = ttk.Label(header, text=f'{self.catalog["place"]}  ·  {self.catalog["zip"]}',
                                   style="Muted.TLabel")
         self.location.pack(side="left", padx=22, pady=(9, 0))
         ttk.Label(header, textvariable=self.state, style="State.TLabel").pack(side="right")
-        ttk.Button(header, text="Setup", command=self.edit_setup).pack(side="right", padx=(0, 10))
+        ttk.Button(header, text="Setup", style="Small.TButton",
+                   command=self.edit_setup).pack(side="right", padx=(10, 0))
+        ttk.Label(header, text="Ctrl+Enter listen  ·  Ctrl+M mute", style="Muted.TLabel").pack(
+            side="right", padx=(0, 6))
 
         self.tabs = ttk.Notebook(body)
         self.tabs.pack(fill="both", expand=True)
         explore, audio, nearby, flight, safety, sensors, saved = (
-            ttk.Frame(self.tabs, style="Card.TFrame", padding=15) for _ in range(7))
+            ttk.Frame(self.tabs, style="Card.TFrame", padding=10) for _ in range(7))
         self.audio_tab = audio
         self.flight_tab = flight
         for page, title in zip((explore, audio, nearby, flight, safety, sensors, saved),
@@ -515,12 +811,21 @@ class Scanner:
         self.band_range.pack(side="left", padx=12)
         ttk.Button(controls, text="Scan & save", style="Primary.TButton",
                    command=self.start_scan).pack(side="right")
+        ttk.Button(controls, textvariable=self.waterfall_button_text,
+                   command=self.toggle_waterfall).pack(side="right", padx=(0, 7))
         ttk.Entry(controls, textvariable=self.threshold, width=5).pack(side="right", padx=8)
         ttk.Label(controls, text="Min. dB", style="CardMuted.TLabel").pack(side="right")
 
-        self.chart = tk.Canvas(explore, background=PALETTE["bg"], height=152, highlightthickness=0)
-        self.chart.pack(fill="x", pady=(0, 12))
+        visual = ttk.Frame(explore, style="Card.TFrame")
+        visual.pack(fill="x", pady=(0, 10))
+        self.chart = tk.Canvas(visual, background=PALETTE["bg"], height=128, highlightthickness=0)
+        self.chart.pack(fill="x")
         self.chart.bind("<Configure>", self.draw_spectrum)
+        self.rf_waterfall = tk.Canvas(visual, background=PALETTE["bg"], height=116, highlightthickness=0)
+        self.rf_waterfall.pack(fill="x", pady=(5, 0))
+        self.rf_view = WaterfallView(
+            self.rf_waterfall,
+            empty_text="Press  Live waterfall  for a scrolling RF spectrogram · single scans appear here too")
 
         results = ttk.Frame(explore, style="Card.TFrame")
         results.pack(fill="both", expand=True)
@@ -532,8 +837,8 @@ class Scanner:
         self.hits_header.pack(anchor="w", pady=(0, 5))
         ttk.Label(side, text="Local channels", style="Heading.TLabel").pack(anchor="w", pady=(0, 5))
         self.hits = self.table(main, (("Frequency", 100), ("Above floor", 110), ("Mode", 65),
-                                      ("Possible station", 240)))
-        self.quick = self.table(side, (("Frequency", 95), ("Channel", 205)), height=7)
+                                      ("Possible station", 240)), height=4)
+        self.quick = self.table(side, (("Frequency", 95), ("Channel", 205)), height=4)
         self.quick_source = ttk.Button(side, text="Channel source", command=self.open_source)
         self.quick_source.pack(anchor="w", pady=(7, 0))
 
@@ -632,25 +937,43 @@ class Scanner:
         self.saved = self.table(saved, (("Frequency", 120), ("Mode", 90),
                                         ("Name", 400), ("List", 150)))
 
-        player = ttk.Frame(body, padding=10, style="Card.TFrame")
-        player.pack(fill="x", pady=(12, 0))
-        ttk.Label(player, text="Live audio", style="Heading.TLabel").pack(side="left", padx=(0, 8))
-        tune = ttk.Entry(player, textvariable=self.frequency, width=11)
-        tune.pack(side="left", padx=(0, 4))
+        dock = ttk.Frame(body, padding=(14, 7), style="Card.TFrame")
+        dock.pack(fill="x", pady=(8, 0))
+        top = ttk.Frame(dock, style="Card.TFrame")
+        top.pack(fill="x")
+        ttk.Label(top, text="LIVE TUNING", style="Eyebrow.TLabel").pack(side="left", padx=(0, 10))
+        ttk.Button(top, text="−", width=3, style="Small.TButton",
+                   command=lambda: self.step_frequency(-1)).pack(side="left")
+        tune = ttk.Entry(top, textvariable=self.frequency, width=10, style="Tune.TEntry")
+        tune.pack(side="left", padx=4)
         tune.bind("<Return>", lambda _: self.start_listen(show_monitor=True))
-        ttk.Label(player, text="MHz", style="CardMuted.TLabel").pack(side="left", padx=(0, 8))
-        self.mode_control(player).pack(side="left", padx=(0, 8))
-        ttk.Button(player, text="Listen", style="Primary.TButton",
-                   command=lambda: self.start_listen(show_monitor=True)).pack(side="left")
-        ttk.Button(player, text="Save", command=self.save_current).pack(side="left", padx=(6, 0))
-        ttk.Button(player, text="Stop receiver", command=self.stop_receiver).pack(side="left", padx=6)
-        ttk.Button(player, text="Monitor", command=lambda: self.tabs.select(self.audio_tab)).pack(side="left")
-        ttk.Progressbar(player, variable=self.meter, maximum=100, length=84).pack(side="right")
-        ttk.Label(player, textvariable=self.audio_summary, style="CardMuted.TLabel").pack(
-            side="right", padx=(0, 9))
-        ttk.Button(player, textvariable=self.mute_text, command=self.toggle_mute).pack(side="right", padx=7)
-        ttk.Label(body, textvariable=self.status, style="Muted.TLabel", wraplength=1140).pack(
-            fill="x", pady=(8, 0))
+        ttk.Button(top, text="+", width=3, style="Small.TButton",
+                   command=lambda: self.step_frequency(1)).pack(side="left")
+        ttk.Label(top, text="MHz", style="CardMuted.TLabel").pack(side="left", padx=(6, 10))
+        self.mode_control(top).pack(side="left", padx=(0, 10))
+        ttk.Label(top, text="Step", style="CardMuted.TLabel").pack(side="left", padx=(0, 4))
+        ttk.Combobox(top, textvariable=self.step, state="readonly", width=5,
+                     values=("Auto", "0.1", "1", "5", "8.33", "10", "12.5", "25", "100", "200")).pack(side="left")
+        ttk.Label(top, textvariable=self.volume_text, style="Card.TLabel").pack(side="right")
+        ttk.Scale(top, from_=0, to=1, variable=self.volume_control, length=128,
+                  command=self.change_volume).pack(side="right", padx=(6, 8))
+        ttk.Label(top, text="Volume", style="CardMuted.TLabel").pack(side="right")
+        ttk.Button(top, textvariable=self.mute_text, command=self.toggle_mute).pack(side="right", padx=(0, 12))
+
+        bottom = ttk.Frame(dock, style="Card.TFrame")
+        bottom.pack(fill="x", pady=(6, 0))
+        ttk.Label(bottom, textvariable=self.audio_summary, style="CardMuted.TLabel").pack(
+            side="left", padx=(0, 9))
+        ttk.Progressbar(bottom, variable=self.meter, maximum=100, length=96).pack(side="left")
+        ttk.Button(bottom, text="Stop receiver", style="Danger.TButton",
+                   command=self.stop_receiver).pack(side="right")
+        ttk.Button(bottom, text="Listen", style="Primary.TButton",
+                   command=lambda: self.start_listen(show_monitor=True)).pack(side="right", padx=(0, 7))
+        ttk.Button(bottom, text="Audio monitor",
+                   command=lambda: self.tabs.select(self.audio_tab)).pack(side="right", padx=(0, 7))
+        ttk.Button(bottom, text="Save favorite", command=self.save_current).pack(side="right", padx=(0, 7))
+        ttk.Label(body, textvariable=self.status, style="Muted.TLabel", wraplength=1200).pack(
+            fill="x", pady=(6, 0))
 
     def mode_control(self, parent):
         control = ttk.Combobox(parent, values=tuple(MODES), textvariable=self.listen_mode,
@@ -660,22 +983,24 @@ class Scanner:
 
     def build_audio(self, page):
         header = ttk.Frame(page, style="Card.TFrame")
-        header.pack(fill="x", pady=(0, 13))
+        header.pack(fill="x", pady=(0, 12))
         ttk.Label(header, textvariable=self.audio_channel, style="AudioTitle.TLabel").pack(side="left")
         ttk.Label(header, textvariable=self.audio_state, style="State.TLabel").pack(side="right")
         control = ttk.Frame(page, style="Card.TFrame")
-        control.pack(fill="x", pady=(0, 14))
-        ttk.Button(control, text="−", width=3, command=lambda: self.step_frequency(-1)).pack(side="left")
-        frequency = ttk.Entry(control, textvariable=self.frequency, width=12)
+        control.pack(fill="x", pady=(0, 12))
+        ttk.Button(control, text="−", width=3, style="Small.TButton",
+                   command=lambda: self.step_frequency(-1)).pack(side="left")
+        frequency = ttk.Entry(control, textvariable=self.frequency, width=11, style="Tune.TEntry")
         frequency.pack(side="left", padx=4)
         frequency.bind("<Return>", lambda _: self.start_listen())
-        ttk.Button(control, text="+", width=3, command=lambda: self.step_frequency(1)).pack(side="left")
-        ttk.Label(control, text="MHz", style="CardMuted.TLabel").pack(side="left", padx=(5, 10))
+        ttk.Button(control, text="+", width=3, style="Small.TButton",
+                   command=lambda: self.step_frequency(1)).pack(side="left")
+        ttk.Label(control, text="MHz", style="CardMuted.TLabel").pack(side="left", padx=(6, 10))
         self.mode_control(control).pack(side="left", padx=(0, 12))
-        ttk.Label(control, text="Step kHz", style="CardMuted.TLabel").pack(side="left", padx=(0, 4))
-        ttk.Combobox(control, textvariable=self.step, state="readonly", width=6,
+        ttk.Label(control, text="Step", style="CardMuted.TLabel").pack(side="left", padx=(0, 4))
+        ttk.Combobox(control, textvariable=self.step, state="readonly", width=5,
                      values=("Auto", "0.1", "1", "5", "8.33", "10", "12.5", "25", "100", "200")).pack(
-                         side="left", padx=(0, 13))
+                         side="left", padx=(0, 12))
         ttk.Label(control, text="RF gain", style="CardMuted.TLabel").pack(side="left", padx=(0, 4))
         gain = ttk.Combobox(control, textvariable=self.rf_gain, state="readonly", width=6,
                             values=("Auto", "0.0", "14.4", "19.7", "25.4", "32.8", "38.6", "42.1", "49.6"))
@@ -686,7 +1011,8 @@ class Scanner:
                                values=("Auto", "Off", "8", "16", "24", "32", "48", "64", "90", "120"))
         squelch.pack(side="left")
         squelch.bind("<<ComboboxSelected>>", self.apply_audio_controls)
-        ttk.Button(control, text="Stop", command=self.stop_receiver).pack(side="right")
+        ttk.Button(control, text="Stop", style="Danger.TButton",
+                   command=self.stop_receiver).pack(side="right")
         ttk.Button(control, text="Listen", style="Primary.TButton", command=self.start_listen).pack(
             side="right", padx=(0, 7))
 
@@ -694,44 +1020,92 @@ class Scanner:
         middle.pack(fill="both", expand=True)
         spectrum = ttk.Frame(middle, style="Card.TFrame")
         spectrum.pack(fill="both", expand=True, side="left", padx=(0, 18))
-        ttk.Label(spectrum, text="Demodulated audio spectrum", style="Heading.TLabel").pack(anchor="w")
-        ttk.Label(spectrum, text="Input before volume and EQ · dBFS", style="CardMuted.TLabel").pack(
-            anchor="w", pady=(4, 10))
-        self.audio_graph = tk.Canvas(spectrum, background=PALETTE["bg"], highlightthickness=0)
-        self.audio_graph.pack(fill="both", expand=True)
+        heading = ttk.Frame(spectrum, style="Card.TFrame")
+        heading.pack(fill="x")
+        ttk.Label(heading, text="Live audio spectrum", style="Heading.TLabel").pack(side="left")
+        ttk.Label(heading, text="Input before volume and EQ · dBFS", style="CardMuted.TLabel").pack(
+            side="right")
+        self.audio_graph = tk.Canvas(spectrum, background=PALETTE["bg"], height=150, highlightthickness=0)
+        self.audio_graph.pack(fill="both", expand=True, pady=(6, 6))
         self.audio_graph.bind("<Configure>", self.draw_audio)
+        ttk.Label(spectrum, text="Audio waterfall · newest audio at the bottom", style="CardMuted.TLabel").pack(
+            anchor="w", pady=(2, 4))
+        self.audio_waterfall = tk.Canvas(spectrum, background=PALETTE["bg"], height=104,
+                                         highlightthickness=0)
+        self.audio_waterfall.pack(fill="x")
+        self.audio_view = WaterfallView(
+            self.audio_waterfall, "Audio waterfall appears while the receiver is running")
 
-        output = ttk.Frame(middle, padding=(0, 0, 0, 4), style="Card.TFrame")
+        meters = ttk.Frame(spectrum, style="Card.TFrame")
+        meters.pack(fill="x", pady=(9, 0))
+        meters.columnconfigure(0, weight=1)
+        meters.columnconfigure(1, weight=1)
+        for column, (label, variable, text, bar_style) in enumerate((
+            ("Receiver input", self.input_level, self.input_level_text, "Input.Horizontal.TProgressbar"),
+            ("Speaker output", self.output_level, self.output_level_text, "Horizontal.TProgressbar"),
+        )):
+            block = ttk.Frame(meters, style="Card.TFrame")
+            block.grid(row=0, column=column, sticky="ew", padx=(0, 14) if column == 0 else (14, 0))
+            row = ttk.Frame(block, style="Card.TFrame")
+            row.pack(fill="x")
+            ttk.Label(row, text=label, style="CardMuted.TLabel").pack(side="left")
+            ttk.Label(row, textvariable=text, style="Card.TLabel").pack(side="right")
+            ttk.Progressbar(block, variable=variable, maximum=100, style=bar_style).pack(
+                fill="x", pady=(4, 0))
+
+        output = ttk.Frame(middle, style="Card.TFrame")
         output.pack(fill="y", side="right")
         ttk.Label(output, text="Speaker output", style="Heading.TLabel").pack(anchor="w")
         device = ttk.Combobox(output, values=tuple(self.devices), textvariable=self.output,
                               state="readonly", width=30)
-        device.pack(fill="x", pady=(6, 9))
+        device.pack(fill="x", pady=(6, 8))
         device.bind("<<ComboboxSelected>>", self.apply_audio_controls)
         controls = ttk.Frame(output, style="Card.TFrame")
-        controls.pack(fill="x", pady=(0, 7))
+        controls.pack(fill="x", pady=(0, 6))
         ttk.Button(controls, textvariable=self.mute_text, command=self.toggle_mute).pack(side="left")
         self.test_button = ttk.Button(controls, text="Test speaker", command=self.test_output)
         self.test_button.pack(side="right")
         volume_row = ttk.Frame(output, style="Card.TFrame")
-        volume_row.pack(fill="x", pady=(8, 11))
+        volume_row.pack(fill="x", pady=(6, 4))
         ttk.Label(volume_row, text="Volume", style="CardMuted.TLabel").pack(side="left", padx=(0, 8))
-        ttk.Scale(volume_row, from_=0, to=1, variable=self.volume_control, length=135,
+        ttk.Scale(volume_row, from_=0, to=1, variable=self.volume_control, length=140,
                   command=self.change_volume).pack(side="left")
         ttk.Label(volume_row, textvariable=self.volume_text, style="Card.TLabel").pack(side="right")
-        ttk.Label(output, text="Audio EQ", style="CardMuted.TLabel").pack(anchor="w")
-        eq = ttk.Combobox(output, textvariable=self.audio_filter, values=FILTERS, state="readonly", width=20)
-        eq.pack(fill="x", pady=(4, 13))
+
+        ttk.Separator(output, orient="horizontal").pack(fill="x", pady=(10, 9))
+        eq_header = ttk.Frame(output, style="Card.TFrame")
+        eq_header.pack(fill="x")
+        ttk.Label(eq_header, text="Equalizer", style="Heading.TLabel").pack(side="left")
+        eq = ttk.Combobox(eq_header, textvariable=self.audio_filter, values=FILTERS,
+                          state="readonly", width=13)
+        eq.pack(side="right")
         eq.bind("<<ComboboxSelected>>", self.apply_equalizer)
-        for label, value, text in (("Receiver input", self.input_level, self.input_level_text),
-                                   ("Speaker output", self.output_level, self.output_level_text)):
-            row = ttk.Frame(output, style="Card.TFrame")
-            row.pack(fill="x", pady=(5, 4))
-            ttk.Label(row, text=label, style="CardMuted.TLabel").pack(side="left")
-            ttk.Label(row, textvariable=text, style="Card.TLabel").pack(side="right")
-            ttk.Progressbar(output, variable=value, maximum=100, length=225).pack(fill="x", pady=(0, 9))
-        ttk.Label(output, textvariable=self.squelch_detail,
-                  style="CardMuted.TLabel", wraplength=240).pack(anchor="w", pady=(11, 0))
+        self.eq_curve = tk.Canvas(output, background=PALETTE["bg"], height=58, highlightthickness=0)
+        self.eq_curve.pack(fill="x", pady=(6, 6))
+        self.eq_curve.bind("<Configure>", self.draw_eq_curve)
+        sliders = ttk.Frame(output, style="Card.TFrame")
+        sliders.pack(fill="x")
+        self.eq_sliders = []
+        for index, centre in enumerate(BAND_CENTERS):
+            sliders.columnconfigure(index, weight=1)
+            column = ttk.Frame(sliders, style="Card.TFrame")
+            column.grid(row=0, column=index, sticky="nsew")
+            ttk.Label(column, textvariable=self.eq_labels[index], style="Card.TLabel",
+                      font=("Segoe UI", 8, "bold")).pack()
+            slider = EqSlider(column, self.eq_gains[index],
+                              lambda value, position=index: self.on_eq_slider(position, value))
+            slider.pack(pady=2)
+            self.eq_sliders.append(slider)
+            label = f"{centre // 1000}k" if centre >= 1000 else str(centre)
+            ttk.Label(column, text=label, style="CardMuted.TLabel",
+                      font=("Segoe UI", 8)).pack()
+        eq_footer = ttk.Frame(output, style="Card.TFrame")
+        eq_footer.pack(fill="x", pady=(6, 0))
+        ttk.Label(eq_footer, text="Live · drag sliders for custom EQ", style="CardMuted.TLabel").pack(side="left")
+        ttk.Button(eq_footer, text="Reset", style="Small.TButton", command=self.reset_equalizer).pack(side="right")
+        ttk.Label(output, textvariable=self.squelch_detail, style="CardMuted.TLabel",
+                  wraplength=270).pack(anchor="w", pady=(10, 0))
+        self.draw_eq_curve()
 
     def table(self, parent, columns, height=9, side="top", expand=True):
         box = ttk.Frame(parent, style="Card.TFrame")
@@ -886,6 +1260,14 @@ class Scanner:
             path = RESULTS / "latest-spectrum.json"
             if path.exists():
                 self.spectrum = json.loads(path.read_text(encoding="utf-8"))
+                if self.rf_view is not None and self.spectrum.get("points"):
+                    powers = [value for _, value in self.spectrum["points"]]
+                    self.rf_view.set_row(self.rf_waterfall_row(powers))
+                label = self.spectrum.get("label")
+                name = next((key for key, band in BANDS.items() if band.label == label), None)
+                if name and name != "Custom" and name != self.band.get():
+                    self.band.set(name)
+                    self.change_band()
         except (OSError, ValueError, KeyError):
             self.status.set("A previous scan could not be loaded. Run a new scan.")
 
@@ -919,9 +1301,73 @@ class Scanner:
         self.mute_text.set("Unmute" if self.muted else "Mute")
         self.update_audio_meter()
 
+    def format_gain(self, value):
+        return f"{value:+.1f}".rstrip("0").rstrip(".").replace("-0", "0") if abs(value) >= 0.05 else "0"
+
+    def equalizer_setting(self):
+        return tuple(self.eq_gains)
+
     def apply_equalizer(self, _event=None):
-        self.filter_setting = self.audio_filter.get()
+        name = self.audio_filter.get()
+        if name in FILTER_GAINS:
+            self.eq_updating = True
+            for index, gain in enumerate(FILTER_GAINS[name]):
+                self.eq_gains[index] = float(gain)
+                if index < len(self.eq_sliders):
+                    self.eq_sliders[index].set(gain)
+                self.eq_labels[index].set(self.format_gain(gain))
+            self.eq_updating = False
+        self.draw_eq_curve()
         self.schedule_audio_save()
+
+    def on_eq_slider(self, index, value):
+        if self.eq_updating:
+            return
+        gain = round(max(-GAIN_LIMIT, min(GAIN_LIMIT, float(value))) * 2) / 2
+        self.eq_gains[index] = gain
+        if index < len(self.eq_sliders):
+            self.eq_sliders[index].set(gain)
+        self.eq_labels[index].set(self.format_gain(gain))
+        if self.audio_filter.get() != "Custom":
+            self.audio_filter.set("Custom")
+            self.status.set("Custom equalizer — changes apply to live audio immediately.")
+        self.draw_eq_curve()
+        self.schedule_audio_save()
+
+    def reset_equalizer(self):
+        self.audio_filter.set("Flat")
+        self.apply_equalizer()
+
+    def draw_eq_curve(self, _event=None):
+        canvas = getattr(self, "eq_curve", None)
+        if canvas is None:
+            return
+        canvas.delete("all")
+        width, height = canvas.winfo_width(), canvas.winfo_height()
+        if width < 40 or height < 20:
+            return
+        p = PALETTE
+        left, right, top, bottom = 8, width - 8, 7, height - 7
+        middle = (top + bottom) / 2
+        for db in (GAIN_LIMIT, 0, -GAIN_LIMIT):
+            y = top + (GAIN_LIMIT - db) / (2 * GAIN_LIMIT) * (bottom - top)
+            canvas.create_line(left, y, right, y, fill=p["grid"], dash=() if db == 0 else (2, 3))
+        for index, centre in enumerate(BAND_CENTERS):
+            x = left + (math.log2(centre / 50) / math.log2(9000 / 50)) * (right - left)
+            canvas.create_line(x, bottom, x, bottom - 3, fill=p["line"])
+        points = []
+        for step in range(97):
+            x = left + (right - left) * step / 96
+            freq = 50 * (9000 / 50) ** (step / 96)
+            response = sum(gain * math.exp(-0.5 * (math.log2(freq / centre) / 0.55) ** 2)
+                           for centre, gain in zip(BAND_CENTERS, self.eq_gains))
+            response = max(-GAIN_LIMIT, min(GAIN_LIMIT, response))
+            y = top + (GAIN_LIMIT - response) / (2 * GAIN_LIMIT) * (bottom - top)
+            points.append((x, y))
+        if len(points) >= 2:
+            canvas.create_line(*[value for point in points for value in point],
+                               fill=p["accent"], width=1.6, smooth=True)
+        canvas.create_text(right, top - 4, text="dB", anchor="e", fill=p["muted"], font=("Segoe UI", 7))
 
     def schedule_audio_save(self):
         if self.audio_save_job is not None:
@@ -932,7 +1378,7 @@ class Scanner:
         self.audio_save_job = None
         self.profile.update(audio_volume=self.level, audio_output=self.output.get(),
                             audio_gain=self.rf_gain.get(), audio_squelch=self.squelch.get(),
-                            audio_filter=self.filter_setting)
+                            audio_filter=self.audio_filter.get(), audio_eq=list(self.eq_gains))
         try:
             radio_profile.write_json(radio_profile.PROFILES, self.profile)
         except OSError as error:
@@ -1020,6 +1466,9 @@ class Scanner:
             selected = self.squelch.get()
             actual = str(self.active_squelch) if self.active_squelch else "off"
             self.squelch_detail.set(f"Squelch: {actual}" + (" (Auto)" if selected == "Auto" else ""))
+            self.audio_waterfall_at = 0.0
+            if self.audio_view is not None:
+                self.audio_view.clear()
         elif label == "VOICE SCAN":
             self.audio_channel.set("Voice scan")
             self.squelch_detail.set("Voice scan uses the bank's RF threshold.")
@@ -1038,24 +1487,67 @@ class Scanner:
                 error = str(exc)
         self.events.put(("done", error))
 
+    def scan_band(self):
+        band = BANDS[self.band.get()]
+        if band.label == "Custom":
+            start = round(float(self.start.get()) * 1e6)
+            stop = round(float(self.stop.get()) * 1e6)
+            if not 500_000 <= start < stop <= 1_766_000_000 or stop - start < 10_000:
+                raise ValueError("Use 0.5–1766 MHz and a span of at least 0.010 MHz.")
+            band = Band("Custom", start, stop, self.mode.get(), band.bin_size, band.threshold)
+        threshold = float(self.threshold.get())
+        if not 0 < threshold <= 60:
+            raise ValueError("Use a threshold above 0 dB and at most 60 dB.")
+        stations = nearby_stations(self.catalog, self.radius_value()) if band.label == "FM" else []
+        return band, threshold, stations
+
     def start_scan(self):
         try:
-            band = BANDS[self.band.get()]
-            if band.label == "Custom":
-                start = round(float(self.start.get()) * 1e6)
-                stop = round(float(self.stop.get()) * 1e6)
-                if not 500_000 <= start < stop <= 1_766_000_000 or stop - start < 10_000:
-                    raise ValueError("Use 0.5–1766 MHz and a span of at least 0.010 MHz.")
-                band = Band("Custom", start, stop, self.mode.get(), band.bin_size, band.threshold)
-            threshold = float(self.threshold.get())
-            if not 0 < threshold <= 60:
-                raise ValueError("Use a threshold above 0 dB and at most 60 dB.")
-            stations = nearby_stations(self.catalog, self.radius_value()) if band.label == "FM" else []
+            band, threshold, stations = self.scan_band()
         except (ValueError, OverflowError) as error:
             self.status.set(f"Check the scan settings. {error}")
             return
         self.status.set(f"Scanning {self.megahertz(band.start)}–{self.megahertz(band.stop)} MHz…")
         self.submit("SCANNING", self.scan, band, threshold, stations, self.quick_channels(band.label))
+
+    def toggle_waterfall(self):
+        if self.waterfall_live:
+            self.stop_receiver()
+        else:
+            self.start_waterfall()
+
+    def start_waterfall(self):
+        try:
+            band, threshold, stations = self.scan_band()
+        except (ValueError, OverflowError) as error:
+            self.status.set(f"Check the scan settings. {error}")
+            return
+        self.waterfall_live = True
+        self.waterfall_sweeps = 0
+        self.waterfall_threshold = threshold
+        self.waterfall_button_text.set("Stop live")
+        self.rf_view.clear()
+        self.status.set(f"Live waterfall on {self.megahertz(band.start)}–{self.megahertz(band.stop)} MHz · "
+                        "streaming a sweep every second")
+        self.submit("WATERFALL", self.water_stream, band, threshold, stations,
+                    self.quick_channels(band.label))
+
+    def water_stream(self, capture, band, threshold, stations, labels):
+        def publish(frequencies, powers, sweeps):
+            signals = find_signals(frequencies, powers, threshold, band, stations, labels)
+            self.events.put(("waterfall", band, frequencies, powers, sweeps, signals))
+        stream_waterfall(band, capture, publish)
+
+    def rf_waterfall_row(self, powers):
+        known = [value for value in powers if math.isfinite(value)]
+        if not known:
+            return [0.0]
+        floor = statistics.median(known)
+        return [max(0.0, min(1.0, (value - floor + 12) / 38)) for value in powers]
+
+    def clear_waterfall_activity(self):
+        self.waterfall_live = False
+        self.waterfall_button_text.set("Live waterfall")
 
     def scan(self, capture, band, threshold, stations, labels):
         frequencies, powers = rtl_spectrum(band, capture.cancelled)
@@ -1094,7 +1586,7 @@ class Scanner:
         receiver.listen(RTL_POWER.with_name("rtl_fm.exe"), signal.hz, signal.mode,
                         output, capture, self.effective_volume,
                         lambda reading: self.events.put(("level", reading)),
-                        squelch=squelch, gain=gain, equalizer=lambda: self.filter_setting)
+                        squelch=squelch, gain=gain, equalizer=lambda: self.equalizer_setting())
 
     def start_aircraft(self):
         self.aircraft = []
@@ -1203,7 +1695,7 @@ class Scanner:
             RTL_POWER.with_name("rtl_fm.exe"), channels, priority, threshold, output,
             capture, self.effective_volume, lambda reading: self.events.put(("level", reading)),
             lambda channel, strength: self.events.put(("watch", channel, strength)),
-            equalizer=lambda: self.filter_setting,
+            equalizer=lambda: self.equalizer_setting(),
         )
 
     def show_activity(self):
@@ -1285,6 +1777,14 @@ class Scanner:
                 badge, summary = "WAITING", "Waiting for audio"
             elif active == "VOICE SCAN":
                 badge, summary = "SCANNING", "Checking the voice bank"
+            elif active == "WATERFALL":
+                badge, summary = "WATERFALL", "Streaming live RF sweeps"
+            elif active == "SCANNING":
+                badge, summary = "SCANNING", "Sweeping the band"
+            elif active == "AIRCRAFT RX":
+                badge, summary = "ADS-B", "Listening at 1090 MHz"
+            elif active == "SENSOR RX":
+                badge, summary = "SENSORS", "Listening for telemetry"
             else:
                 badge, summary = "IDLE", "Audio stopped"
             self.input_level.set(0)
@@ -1313,6 +1813,11 @@ class Scanner:
         self.audio_state.set(badge)
         self.audio_summary.set(summary)
 
+    def push_audio_waterfall(self, reading):
+        if self.audio_view is None or not getattr(reading, "columns", ()):
+            return
+        self.audio_view.add_row([(value + 96) / 84 for value in reading.columns])
+
     def draw_audio(self, _event=None):
         graph = self.audio_graph
         graph.delete("all")
@@ -1320,10 +1825,10 @@ class Scanner:
         w, h = graph.winfo_width(), graph.winfo_height()
         if w < 160 or h < 80:
             return
-        left, right, top, bottom = 44, w - 18, 19, h - 32
+        left, right, top, bottom = 44, w - 18, 19, h - 30
         for db in (0, -12, -24, -36, -48, -60, -72):
             y = top + (-db / 72) * (bottom - top)
-            graph.create_line(left, y, right, y, fill=p["line"])
+            graph.create_line(left, y, right, y, fill=p["grid"] if db else p["line"])
             graph.create_text(left - 7, y, text=str(db), anchor="e", fill=p["muted"],
                               font=("Segoe UI", 9))
         band_width = (right - left) / len(BAND_CENTERS)
@@ -1331,17 +1836,20 @@ class Scanner:
         for index, frequency in enumerate(BAND_CENTERS):
             center = left + band_width * (index + 0.5)
             label = f"{frequency // 1000}k" if frequency >= 1000 else str(frequency)
-            graph.create_text(center, bottom + 15, text=label, fill=p["muted"],
-                              font=("Segoe UI", 9))
-            width = band_width * 0.29
+            graph.create_text(center, bottom + 14, text=label, fill=p["muted"],
+                              font=("Segoe UI", 8))
+            width = band_width * 0.31
             graph.create_rectangle(center - width, top, center + width, bottom,
-                                   fill="#14273a", outline="")
+                                   fill="#132539", outline="")
             if reading:
                 value = max(-72, min(0, reading.bands[index]))
                 y = top + (-value / 72) * (bottom - top)
                 graph.create_rectangle(center - width, y, center + width, bottom,
                                        fill=p["accent"], outline="")
-        graph.create_text(right, bottom + 15, text="Hz", anchor="e", fill=p["muted"],
+                if value > -60:
+                    graph.create_line(center - width, y, center + width, y,
+                                      fill="#d9fff4", width=1)
+        graph.create_text(right, bottom + 14, text="Hz", anchor="e", fill=p["muted"],
                           font=("Segoe UI", 8))
 
     def poll(self):
@@ -1352,6 +1860,7 @@ class Scanner:
             except queue.Empty:
                 break
             if message[0] == "done":
+                ended = self.state.get()
                 stopped = self.capture.cancelled.is_set()
                 self.capture = None
                 self.state.set("READY")
@@ -1359,11 +1868,13 @@ class Scanner:
                 self.active_squelch = 0
                 self.audio_reading = None
                 self.audio_channel.set("Receiver ready")
+                if ended == "WATERFALL":
+                    self.clear_waterfall_activity()
                 redraw_audio = True
                 if message[1]:
                     self.status.set(message[1])
                 elif stopped:
-                    self.status.set("Receiver stopped.")
+                    self.status.set("Live waterfall stopped." if ended == "WATERFALL" else "Receiver stopped.")
                 if self.closing:
                     self.window.destroy()
                     return
@@ -1376,8 +1887,29 @@ class Scanner:
                     self.submit(label, work, *args)
             elif message[0] == "level":
                 self.audio_reading = message[1]
-                self.audio_read_at = time.monotonic()
+                now = time.monotonic()
+                self.audio_read_at = now
+                if now - self.audio_waterfall_at >= 0.16:
+                    self.audio_waterfall_at = now
+                    self.push_audio_waterfall(self.audio_reading)
                 redraw_audio = True
+            elif message[0] == "waterfall":
+                _, band, frequencies, powers, sweeps, signals = message
+                self.waterfall_sweeps = sweeps
+                self.spectrum = {
+                    "start": band.start, "stop": band.stop, "label": band.label,
+                    "points": [[round(hz), round(power, 2)] for hz, power in zip(frequencies, powers)],
+                }
+                self.draw_spectrum()
+                if self.rf_view is not None:
+                    self.rf_view.add_row(self.rf_waterfall_row(powers))
+                if sweeps == 1 or sweeps % 2 == 1:
+                    self.show_hits(signals)
+                else:
+                    self.signals = signals
+                threshold = getattr(self, "waterfall_threshold", 0)
+                self.status.set(f"Live waterfall · sweep {sweeps} · {len(signals)} signals above "
+                                f"+{threshold:g} dB")
             elif message[0] == "speaker_test":
                 self.test_button.state(["!disabled"])
                 self.status.set(message[1])
@@ -1393,6 +1925,9 @@ class Scanner:
                 _, signals, self.spectrum, path, synced = message
                 self.show_hits(signals)
                 self.draw_spectrum()
+                if self.rf_view is not None and self.spectrum.get("points"):
+                    powers = [value for _, value in self.spectrum["points"]]
+                    self.rf_view.set_row(self.rf_waterfall_row(powers))
                 if self.spectrum["label"] == "FM":
                     self.last_fm = {row.hz: row.above_floor for row in signals}
                     self.show_nearby()

@@ -14,14 +14,16 @@ The tuner can serve one receiver application at a time. Stop playback in other r
 
 | View | Functions |
 | --- | --- |
-| Band scanner | FM, medium-wave AM, aviation voice, NOAA weather, shortwave, marine, amateur, and custom sweeps. View the measured spectrum, rank signals, and save results. |
+| Band scanner | FM, medium-wave AM, aviation voice, NOAA weather, shortwave, marine, amateur, and custom sweeps. View the measured spectrum and a scrolling **Live waterfall**, rank signals, and save results. |
 | Nearby FM | Find licensed FM transmitters within the ZIP-centered radius and compare their frequencies with your own scans. Shared frequencies require over-the-air identification. |
-| Audio monitor | Tune by frequency or step size, select gain and squelch, and see a live spectrum with input and output meters. Adjust volume, mute, try the voice EQ, or play a test tone on the selected speaker. Save favorites from the tuning bar. |
+| Audio monitor | Tune by frequency or step size, select gain and squelch, and watch a live audio spectrum with an audio waterfall, input and output meters. Adjust volume, mute, pick a **graphic 8-band equalizer** preset or drag custom sliders (changes apply live), or play a test tone on the selected speaker. Save favorites from the bottom tuning dock. |
 | Aircraft radar | Receive 1090 MHz ADS-B identities, altitude, ground speed, and track. Plot paired position fixes, labeled local estimates, and short aircraft trails. |
 | Public safety | Add analog AM or NFM frequencies to a watch bank. Set its signal threshold, mark a priority channel, hold a channel, and review a local activity log. Add published clear digital channels to the optional SDRTrunk playlist. |
 | Sensors | Receive supported weather and environmental telemetry with the optional rtl_433 decoder. |
 
 AM broadcast and shortwave need a dongle and antenna with a usable HF path. Reception ranges vary with the antenna, frequency, and terrain. Radio Desk displays the broadcasts it receives locally.
+
+The bottom tuning dock is available on every view: step and type a frequency, change mode, adjust volume, mute, start or stop listening, and jump to the Audio monitor. **Ctrl+Enter** starts listening and **Ctrl+M** toggles mute.
 
 ## Optional open-source tools
 

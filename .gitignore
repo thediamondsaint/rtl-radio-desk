@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+/.venv/
+/Scans/
+/stations.json
+/profile.json
+/fm-directory.json
+/local-channels.json
+*.csv
+*.iq
+*.wav
+*.log
+*.tmp
+*.zip
+*.exe
+*.dll
+*.jar

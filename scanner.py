@@ -1,4 +1,3 @@
-import bisect
 import csv
 import io
 import json
@@ -21,6 +20,7 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 
 import public_safety
 import radio_profile
+import radio_scan
 from radio_icons import IconButton
 import receiver
 import setup_tools
@@ -28,31 +28,26 @@ from audio_monitor import (BAND_CENTERS, CUSTOM_FILTER, FILTERS, FILTER_GAINS, F
                             band_label, equalizer_response, quantize_gain, resolve_equalizer)
 from band_plan import (BANDS, CATEGORIES, CHANNEL_PLANS, Band, band_for_label, bands_for_category,
                        resolve_channel)
+from radio_scan import MODES, Signal, find_signals, parse_power_row
 
 
 RESULTS = radio_profile.DATA_HOME / "Scans"
 RTL_POWER = radio_profile.DATA_HOME / "missing" / "rtl_power.exe"
 SDRPP = radio_profile.DATA_HOME / "sdrpp.exe"
 FREQUENCY_MANAGER = SDRPP.with_name("frequency_manager_config.json")
-MODES = {"NFM": (0, 12500), "WFM": (1, 150000), "AM": (2, 10000),
-         "USB": (4, 2800), "CW": (5, 500), "LSB": (6, 2800)}
+
 STEP_VALUES = ("Auto", "0.1", "1", "5", "8.33", "10", "12.5", "25", "100", "200")
 EQ_CURVE_FREQUENCIES = tuple(50 * (9000 / 50) ** (step / 96) for step in range(97))
 RF_DISPLAY_RATES = {"Off": 0, "1 fps": 1, "2 fps": 2, "5 fps": 5, "10 fps": 10}
 RF_FLOOR_OFFSET = 12
 RF_WATERFALL_SPAN = 38
 AUDIO_WATERFALL_SPAN = 84
-CHANNEL_WINDOWS = {"FM": (65_000, 900_000), "AM": (950, 9000),
-                   "Airband": (5500, 20_000), "Weather": (5200, 20_000)}
+
 
 
 def configure_paths(profile):
     global RTL_POWER, SDRPP, FREQUENCY_MANAGER
-    found = sorted((radio_profile.DATA_HOME / "tools" / "RTL-SDR").glob("*/x64/rtl_power.exe"))
-    radio = os.environ.get("RTL_POWER_EXE") or (
-        Path(profile["rtl_dir"]) / "rtl_power.exe" if profile.get("rtl_dir") else None)
-    RTL_POWER = Path(radio or shutil.which("rtl_power") or (
-        found[-1] if found else radio_profile.DATA_HOME / "missing" / "rtl_power.exe"))
+    RTL_POWER = radio_scan.resolve_rtl_power(profile)
     SDRPP = Path(os.environ.get("SDRPP_EXE") or profile.get("sdrpp_exe")
                  or shutil.which("sdrpp") or radio_profile.DATA_HOME / "sdrpp.exe")
     FREQUENCY_MANAGER = SDRPP.with_name("frequency_manager_config.json")
@@ -128,14 +123,6 @@ def complete_setup(result):
     catalog = radio_profile.get_catalog(profile)
     radio_profile.write_json(radio_profile.PROFILES, profile)
     return profile, catalog
-
-
-@dataclass(frozen=True)
-class Signal:
-    hz: int
-    above_floor: float | None
-    mode: str
-    calls: str = ""
 
 
 @dataclass(frozen=True)
@@ -321,77 +308,11 @@ def nearby_stations(catalog, radius):
 
 
 def rtl_power_arguments(band, interval, single_shot=False):
-    args = [str(RTL_POWER), "-f", f"{band.start}:{band.stop}:{band.bin_size}", "-g", "32.8",
-            "-w", "hann-poisson", "-c", "35%", "-i", str(interval)]
-    if band.start < 24_000_000:
-        args.append("-D")
-    if band.peak:
-        args.append("-P")
-    if single_shot:
-        args.append("-1")
-    args.append("-")
-    return args
-
-
-def parse_power_row(line):
-    """Parse one rtl_power CSV line into (low, high, step, powers) or None."""
-    row = next(csv.reader(io.StringIO(line)), None)
-    if not row or len(row) < 7:
-        return None
-    try:
-        low, high, step = map(float, row[2:5])
-        powers = [float(value) for value in row[6:] if value.strip()]
-    except ValueError:
-        return None
-    if not all(map(math.isfinite, (low, high, step))) or step <= 0 or not powers:
-        return None
-    return low, high, step, powers
+    return radio_scan.rtl_power_arguments(RTL_POWER, band, interval, single_shot)
 
 
 def rtl_spectrum(band, cancelled, interval=None):
-    if not RTL_POWER.is_file():
-        raise FileNotFoundError(f"rtl_power.exe was not found at {RTL_POWER}")
-    start, stop = band.start, band.stop
-    if interval is None:
-        interval = max(8 if band.peak else 5, math.ceil((stop - start) / 7_000_000))
-    args = rtl_power_arguments(band, interval, single_shot=True)
-    with subprocess.Popen(
-        args, cwd=RTL_POWER.parent, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, errors="replace", creationflags=subprocess.CREATE_NO_WINDOW,
-    ) as sweep:
-        deadline = time.monotonic() + 2 * interval + 12
-        while True:
-            if cancelled.is_set() or time.monotonic() >= deadline:
-                sweep.kill()
-                sweep.communicate()
-                message = "Scan cancelled." if cancelled.is_set() else "The receiver did not finish the scan."
-                raise RuntimeError(message)
-            try:
-                output, log = sweep.communicate(timeout=0.4)
-                break
-            except subprocess.TimeoutExpired:
-                continue
-        returncode = sweep.returncode
-    if any(word in log for word in ("usb_claim_interface", "Resource busy", "Failed to open rtlsdr")):
-        raise RuntimeError("Stop playback in SDR++ or SDRTrunk to free the dongle, then scan again.")
-    bins = {}
-    for line in io.StringIO(output):
-        parsed = parse_power_row(line)
-        if parsed is None:
-            continue
-        low, high, step, powers = parsed
-        for i, power in enumerate(powers):
-            hz = round(low + i * step)
-            if band.label == "AM" and abs(hz - (low + high) / 2) < 2 * step:
-                continue
-            if start <= hz <= stop and hz < high and math.isfinite(power):
-                bins[hz] = max(power, bins.get(hz, -math.inf))
-    if returncode or not bins:
-        details = [line.strip() for line in log.splitlines() if line.strip()]
-        detail = details[-1] if details else "No spectrum data returned."
-        raise RuntimeError(f"{detail} Check the dongle and stop playback before scanning.")
-    frequencies = sorted(bins)
-    return frequencies, [bins[hz] for hz in frequencies]
+    return radio_scan.rtl_spectrum(RTL_POWER, band, cancelled, interval)
 
 
 def stream_waterfall(band, capture, notify, width=480):
@@ -456,69 +377,6 @@ def _emit_waterfall(pending, width, start, stop, sweeps, notify):
     notify(frequencies, columns, sweeps)
     return True
 
-
-def find_signals(frequencies, powers, threshold, band, stations, labels=None):
-    found = []
-    labels = labels or {}
-    if len(frequencies) > 1:
-        differences = [b - a for a, b in zip(frequencies[:5], frequencies[1:6]) if b > a]
-        spacing = min(differences) if differences else band.bin_size
-    else:
-        spacing = band.bin_size
-    spacing = max(spacing, 1)
-    if band.channels is not None:
-        calls_by_frequency = {}
-        for station in stations:
-            calls_by_frequency.setdefault(station["frequency_hz"], []).append(station["call"])
-        base_width, base_neighborhood = CHANNEL_WINDOWS.get(
-            band.label, (max(band.bin_size * 2, 5000), max(band.bin_size * 8, 20_000)))
-        width = max(base_width, spacing * 0.75)
-        neighborhood = max(base_neighborhood, spacing * 4)
-        minimum = 3 if band.label == "FM" and spacing <= 25_000 else 1
-        for hz in band.channels:
-            left = bisect.bisect_left(frequencies, hz - width)
-            right = bisect.bisect_right(frequencies, hz + width)
-            near = bisect.bisect_left(frequencies, hz - neighborhood)
-            far = bisect.bisect_right(frequencies, hz + neighborhood)
-            floor = powers[near:left] + powers[right:far]
-            if right - left < minimum or len(floor) < 3:
-                continue
-            channel = powers[left:right]
-            level = max(channel) if band.label in ("AM", "Airband") else statistics.median(channel)
-            strength = level - statistics.median(floor)
-            if strength >= threshold:
-                calls = ", ".join(dict.fromkeys(calls_by_frequency.get(hz, [])))
-                source = labels.get(hz, calls)
-                found.append(Signal(hz, strength, band.mode, source))
-    else:
-        label_items = sorted((int(hz), name) for hz, name in labels.items())
-        label_keys = [item[0] for item in label_items]
-        label_tolerance = max(2000, min(15_000, MODES[band.mode][1] * 0.8))
-
-        def label_for(hz):
-            if not label_keys:
-                return ""
-            position = bisect.bisect_left(label_keys, hz)
-            options = [index for index in (position - 1, position) if 0 <= index < len(label_items)]
-            if not options:
-                return ""
-            best = min(options, key=lambda index: abs(label_items[index][0] - hz))
-            frequency, name = label_items[best]
-            return name if abs(frequency - hz) <= label_tolerance else ""
-
-        previous = None
-        for index, (hz, level) in enumerate(zip(frequencies, powers)):
-            nearby = powers[max(0, index - 18):max(0, index - 2)] + powers[index + 3:index + 19]
-            strength = level - statistics.median(nearby) if nearby else 0.0
-            if strength >= threshold:
-                signal = Signal(hz, strength, band.mode, label_for(hz))
-                if previous and hz - previous < MODES[band.mode][1]:
-                    if strength > found[-1].above_floor:
-                        found[-1] = signal
-                else:
-                    found.append(signal)
-                previous = hz
-    return sorted(found, key=lambda signal: (-signal.above_floor, signal.hz))
 
 
 def atomic_text(path, content):

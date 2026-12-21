@@ -16,9 +16,11 @@ npm start -- --demo
 
 For real reception, select **RTL-SDR · live** in Electron. Live mode also needs the Python and RTL-SDR setup described in the [Electron guide](electron/README.md). The public demo uses synthetic signals only and does not access a USB device.
 
+Electron now covers the live RF spectrum and waterfall, the band scanner (40 bands, custom ranges, scan, live sweep, smart hunt), the audio monitor (meters, EQ, recording), saved channels, and the Nearby FM directory. The [migration checklist](electron/MIGRATION.md) tracks what is left before the legacy UI is retired.
+
 ## Legacy Tkinter scanner
 
-Keep using `Start Scanner.cmd` or `python scanner.py` for the 40-band catalogue, smart hunt, aircraft tracking, sensor decoding, and other features not yet ported.
+Keep using `Start Scanner.cmd` or `python scanner.py` for the features not yet ported, including aircraft tracking, sensor decoding, the full audio monitor, and saved-channel management. Electron now has the band catalogue, live sweeps, and Smart Hunt; its new receiver paths still need hardware verification.
 
 ### Legacy first run
 

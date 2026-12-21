@@ -10,9 +10,25 @@ npm ci
 npm start
 ```
 
-Select **RTL-SDR · live**, enter a frequency, choose WFM/NFM/AM, and click the play button. **Play audio** routes audio to the Windows default device; the waveform is measured before volume. Python on `PATH` must have NumPy/SciPy (`python -m pip install numpy scipy`) and the existing Radio Desk RTL-SDR setup. Set `RADIO_DESK_PYTHON` to an absolute Python executable path if needed. To try it without hardware, use **Synthetic demo** or `npm start -- --demo`; choose a sample signal and refresh rate, and use the freeze button to hold all three charts without stopping the receiver.
+Select **RTL-SDR · live**, enter a frequency, choose an analog mode (WFM, NFM, AM, USB, LSB, or CW), and click the play button. **Play audio** routes audio to the Windows default device; the waveform is measured before volume. Python on `PATH` must have NumPy/SciPy (`python -m pip install numpy scipy`) and the existing Radio Desk RTL-SDR setup. Set `RADIO_DESK_PYTHON` to an absolute Python executable path if needed. To try it without hardware, use **Synthetic demo** or `npm start -- --demo`; choose a sample signal and refresh rate, and use the freeze button to hold all three charts without stopping the receiver.
 
-[GitHub Pages](https://thediamondsaint.github.io/rtl-radio-desk/) runs the same UI and drawing worker with synthetic frames only; it does not access USB or play receiver audio. Edit the UI in `electron/`, then run `npm run pages` to update the five public assets. `npm run pages:check` catches drift. The former showcase is preserved at `/legacy.html` on the project site.
+[GitHub Pages](https://thediamondsaint.github.io/rtl-radio-desk/) runs the same UI and drawing worker with synthetic frames only; it does not access USB or play receiver audio. Edit the UI in `electron/`, generate the band manifest with `python electron/build-catalogue.py` from the repo root if `band_plan.py` changes, then run `npm run pages` in `electron/` to update the public assets. `npm run pages:check` catches UI drift. The former showcase is preserved at `/legacy.html` on the project site.
+
+## Band scanner
+
+Open **Band scanner** to filter the shared 40-band catalogue by category, choose a custom frequency range, or tune a shortcut. **Scan once** shows detections above the selected threshold and saves a local CSV for live scans; **Live sweep** continuously displays the full band; **Smart hunt** alternates between sweeping and briefly listening to detected activity. Click a result frequency to listen directly. All three workflows have a synthetic mode for testing without a tuner. The main toolbar's Stop button ends whichever operation owns the receiver.
+
+## Audio monitor
+
+Open **Audio monitor** for input and output peak meters, RMS, an audio-frequency spectrum and waterfall, and an eight-band EQ with presets and a response graph. Volume, mute, and EQ can be adjusted during manual playback. Output device, RF gain, and squelch apply on the next start. Use **Test speaker** to check the Windows audio path, and **Record WAV** to capture post-EQ, post-volume audio during live playback started with **Play audio** enabled. Muting or turning the volume to zero records silence. **Open recordings** opens the local folder. The synthetic demo exercises the displays and EQ preview without playing or recording tuner audio. Repeat the offline UI check with `npm exec -- electron ./e2e-audio.cjs`.
+
+## Saved channels and Nearby FM
+
+**Saved channels** lists every `*-bookmarks.json` under the local Scans folder with unsaved-write-free reads. Filter by name, frequency, mode, or list; click a frequency to tune; **Save favorite** records the current tuning; rename, delete, and **Export all (SDR++)** write the existing SDR++ bookmark format. Destinations outside the Scans folder are refused and writes are staged atomically.
+
+**Nearby FM** reads the cached station directory for a ZIP code and radius, lists licensed transmitters nearest-first with distance, and tunes a station in WFM. **Update** reads the cache only; **Refresh directory** is the single action that contacts providers and updates the local cache. Opening the panel uses the saved profile ZIP when the field is empty.
+
+Offline checks: `npm test`, then `npm run e2e` for the five Electron smokes (spectrum/scan, audio, saved channels, FM renderer, FM IPC). Python side: `python -m unittest test_saved_channels test_fm_directory` from the repo root, plus `python electron/verify-live.py` with the tuner connected.
 
 ## Design decisions from the research
 
@@ -32,7 +48,7 @@ Five-second runs after the first frame, with the Electron window open. Draw time
 
 One frame can remain in flight at the benchmark cutoff. In the live run, 149 of 150 frames had nonzero demodulated waveform data. `npm test` exercises binary framing, mailbox backpressure, and renderer input validation. `npm run live-test` and `npm run bench` repeat the measurements. The live test defaults to 98.5 MHz, WFM, with audio playback muted.
 
-This is a foundation, not full feature parity or a packaged installer. Next: port the band catalogue and smart hunt, support changing settings without restarting capture, and run longer tests across different window sizes, devices and RF modes before raising the default acquisition/display rates.
+This is not full feature parity or a packaged installer. See the [migration checklist](MIGRATION.md) for remaining features and the criteria for retiring the Tkinter UI.
 
 ## Sources
 

@@ -4,6 +4,16 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('radio', {
   connect: () => ipcRenderer.invoke('radio:connect'),
   start: settings => ipcRenderer.invoke('radio:start', settings),
+  scan: settings => ipcRenderer.invoke('radio:scan', settings),
+  savedChannels: request => ipcRenderer.invoke('radio:saved-channels',request),
+  nearbyFM: request => ipcRenderer.invoke('radio:nearby-fm',request),
+  scanEvents: handler => { ipcRenderer.on('radio:scan-event', (_event, event) => handler(event)); },
+  audioDevices: () => ipcRenderer.invoke('radio:audio-devices'),
+  audioMix: settings => ipcRenderer.invoke('radio:audio-mix',settings),
+  audioEvents: handler => { ipcRenderer.on('radio:audio-event',(_event,event)=>handler(event)); },
+  recording: enabled => ipcRenderer.invoke('radio:record',enabled),
+  speakerTest: settings => ipcRenderer.invoke('radio:speaker-test',settings),
+  openRecordings: () => ipcRenderer.invoke('radio:recordings'),
   stop: () => ipcRenderer.invoke('radio:stop'),
   status: handler => { ipcRenderer.on('radio:status', (_event, status) => handler(status)); },
 });

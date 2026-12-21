@@ -213,7 +213,8 @@ def receiver_error(log):
 
 def listen(executable, frequency, mode, device, capture, volume, notify,
            squelch=0, quiet_timeout=None, gain=32.8, equalizer=lambda: "Flat", recorder=None,
-           max_duration=None, rf_notify=None, rf_fps=lambda: 0, pcm_preview=None):
+           max_duration=None, rf_notify=None, rf_fps=lambda: 0, pcm_preview=None, *,
+           audio_mix=None, meter_closed_squelch=False):
     modes = {"WFM": "wbfm", "NFM": "fm", "AM": "am",
              "USB": "usb", "LSB": "lsb", "CW": "usb"}
     if mode not in modes:
@@ -293,12 +294,13 @@ def listen(executable, frequency, mode, device, capture, volume, notify,
                             break
                     if pcm_preview is not None:
                         pcm_preview(raw)
-                    audio = audio_filter.apply(raw, equalizer(), volume())
+                    eq, level = audio_mix() if audio_mix is not None else (equalizer(), volume())
+                    audio = audio_filter.apply(raw, eq, level)
                     encoded = audio.tobytes()
                     if recorder is not None:
                         recorder.write(encoded)
                     player.write(encoded, capture.cancelled)
-                    if opened and now - last_update >= 0.10 and raw:
+                    if (opened or meter_closed_squelch) and now - last_update >= 0.10 and raw:
                         notify(analyzer.read(raw, audio))
                         last_update = time.monotonic()
             finally:

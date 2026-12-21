@@ -35,7 +35,7 @@ function latestOnly(send) {
 }
 
 function validate(value) {
-  if (!value || !['live','demo'].includes(value.source) || !['WFM','NFM','AM'].includes(value.mode) ||
+  if (!value || !['live','demo'].includes(value.source) || !['WFM','NFM','AM','USB','LSB','CW'].includes(value.mode) ||
       ![10,20,30,60].includes(value.fps) || typeof value.mhz !== 'number' || !Number.isFinite(value.mhz) ||
       value.mhz < 0.5 || value.mhz > 1766 || typeof value.audio !== 'boolean') throw Error('Invalid receiver settings');
   return {source:value.source, hz:Math.round(value.mhz * 1e6), mode:value.mode, fps:value.fps, audio:value.audio};

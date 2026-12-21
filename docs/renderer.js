@@ -5,30 +5,42 @@ const show = (message,phase) => {
   $('status').textContent=message;
   $('status').dataset.phase=phase;
   if (phase==='idle' || phase==='error') $('metrics').textContent='Not streaming';
+  monitor?.state();
 };
 const presets = {WFM:98.5,NFM:446,AM:121.5};
-let worker, frozen=false;
+let worker, monitor, frozen=false, manual=false, manualAudible=false;
 
 function browserDemo() {
   const {port1,port2}=new MessageChannel();
-  let timer, run=0, busy=false;
-  port1.onmessage=({data})=>{ if(data?.type==='ack') busy=false; };
+  let timer, run=0, busy=false, pending=null, report=()=>{};
+  const dispatch=buffer=>{
+    busy=true;
+    port1.postMessage({type:'frame',run,sent:Date.now(),buffer},[buffer]);
+  };
+  const publish=buffer=>{if(busy) pending=buffer;else dispatch(buffer);};
+  const axis=event=>{pending=null;port1.postMessage({...event,type:'reset',run:++run,demo:true});};
+  port1.onmessage=({data})=>{
+    if(data?.type!=='ack') return;
+    busy=false;
+    if(pending) {const next=pending;pending=null;dispatch(next);}
+  };
   worker.postMessage({type:'port',port:port2},[port2]);
   return {
     start({mode,mhz,fps}) {
       clearInterval(timer);
-      const current=++run;
-      port1.postMessage({type:'reset',run:current,hz:Math.round(mhz*1e6),span:mode==='WFM'?256:240});
-      const tick=()=>{
-        if (busy || document.hidden) return;
-        busy=true;
-        const buffer=globalThis.radioDemoFrame(performance.now()/1000,mode);
-        port1.postMessage({type:'frame',run:current,sent:Date.now(),buffer},[buffer]);
-      };
+      axis({hz:Math.round(mhz*1e6),span:mode==='WFM'?256:240,mode});
+      const tick=()=>{if (!document.hidden) publish(globalThis.radioDemoFrame(performance.now()/1000,mode));};
       tick(); timer=setInterval(tick,Math.round(1000/fps));
       show('Synthetic demo · running','running');
     },
-    stop() { clearInterval(timer); show('Demo stopped','idle'); },
+    scanEvents(handler) {report=handler;},
+    scan(value) {
+      clearInterval(timer);
+      const task=globalThis.radioScanModel.demoScanner(value,{publish,axis,report,
+        status:message=>show(message,'running'),done:message=>{clearInterval(timer);show(message,'idle');}});
+      timer=setInterval(()=>{if(!document.hidden) task(performance.now());},Math.round(1000/value.fps));
+    },
+    stop() { clearInterval(timer); pending=null; show('Demo stopped','idle'); },
   };
 }
 
@@ -43,15 +55,17 @@ function setFreeze(value) {
 }
 
 async function action(fn) {
-  $('start').disabled=$('stop').disabled=true;
+  const controls=[...document.querySelectorAll('#start,#stop,#scan-tools button')];
+  controls.forEach(button=>{button.disabled=true;});
   try { await fn(); } catch(error) { show(error.message,'error'); }
-  finally { $('start').disabled=$('stop').disabled=false; }
+  finally { controls.forEach(button=>{button.disabled=false;}); }
 }
 
 function sourceUI() {
   const demo=$('source').value==='demo';
   $('preset-label').hidden=!demo;
   $('audio-label').hidden=demo;
+  monitor?.state();
   $('source-note').textContent=hosted?'Browser demo · all signals are synthetic. Use the Electron desktop app for USB reception.':
     demo?'Synthetic source · no tuner or speakers required.':'RTL-SDR source · one app at a time can own the USB tuner.';
 }
@@ -69,14 +83,35 @@ function init() {
   const observer=new ResizeObserver(resize);
   canvases.forEach(c=>observer.observe(c)); resize();
   worker.onmessage=({data})=>{
+    if(data.type==='audio') monitor?.meter(data);
     if(data.type==='stats' && !frozen && $('status').dataset.phase==='running') $('metrics').textContent=`${data.fps.toFixed(1)} fps · ${data.draw.toFixed(2)} ms draw`;
     if(data.type==='tuned') $('details').textContent=`${(data.hz/1e6).toFixed(6)} MHz center · ${data.span} kHz window`;
   };
   worker.onerror=event=>show(`Display worker: ${event.message}`,'error');
   const api=hosted?browserDemo():window.radio;
+  monitor=installAudioMonitor(api,worker,{hosted,isFrozen:()=>frozen,source:()=>$('source').value,
+    status:()=>manual?$('status').dataset.phase:'idle', audible:()=>manualAudible});
   const settings=()=>({source:$('source').value,mhz:$('frequency').valueAsNumber,
-    mode:$('mode').value,fps:Number($('fps').value),audio:$('audio').checked});
-  const start=()=>{setFreeze(false);return api.start(settings());};
+    mode:$('mode').value,fps:Number($('fps').value),audio:$('audio').checked,
+    monitor:monitor.settings(Math.round($('frequency').valueAsNumber*1e6),$('mode').value)});
+  const start=()=>{setFreeze(false);const value=settings();manual=true;manualAudible=value.audio;return api.start(value);};
+  const scanner={scanEvents:api.scanEvents,scan:value=>{manual=false;monitor.state();return api.scan(value);}};
+  const tune=(hz,mode)=>{
+    $('frequency').value=hz/1e6; $('mode').value=mode; return action(start);
+  };
+  installBandScanner(scanner,action,setFreeze,settings,tune);
+  installSavedChannels(api.savedChannels,tune,()=>({hz:Math.round($('frequency').valueAsNumber*1e6),mode:$('mode').value}));
+  installNearbyFM(api,tune);
+  function step(direction) {
+    const field=$('frequency'), hz=Math.round(field.valueAsNumber*1e6);
+    if(!Number.isFinite(hz)) {field.reportValidity();return;}
+    const mode=$('mode').value, selection=$('tuning-step').value;
+    const automatic={WFM:200,NFM:12.5,AM:hz<2000000?10:25};
+    const stepHz=selection==='auto'?Math.round((automatic[mode]??1)*1000):Math.round(Number(selection)*1000);
+    field.value=Math.max(500000,Math.min(1766000000,hz+direction*stepHz))/1e6;
+    if(manual && $('status').dataset.phase==='running') void action(start);
+  }
+  $('tune-down').addEventListener('click',()=>step(-1));$('tune-up').addEventListener('click',()=>step(1));
   $('source').addEventListener('change',sourceUI);
   $('preset').addEventListener('change',()=>{
     const mode=$('preset').value;
@@ -84,7 +119,7 @@ function init() {
     if ($('status').dataset.phase==='running' && hosted) void action(start);
   });
   $('controls').addEventListener('submit',event=>{event.preventDefault();void action(start);});
-  $('stop').addEventListener('click',()=>void action(()=>api.stop()));
+  $('stop').addEventListener('click',()=>void action(()=>{manual=false;monitor.state();return api.stop();}));
   $('freeze').addEventListener('click',()=>setFreeze(!frozen));
   if (hosted) {
     $('source').querySelector('[value=live]').remove();

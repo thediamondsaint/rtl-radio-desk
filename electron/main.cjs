@@ -1,26 +1,45 @@
-const { app, BrowserWindow, ipcMain, MessageChannelMain, protocol, net } = require('electron');
-const { spawn } = require('node:child_process');
+const { app, BrowserWindow, ipcMain, MessageChannelMain, protocol, net, shell, dialog } = require('electron');
+const { spawn, execFile } = require('node:child_process');
+const { promisify }=require('node:util');
+const {mkdir}=require('node:fs/promises');
+const execPython=promisify(execFile);
+const python=()=>process.env.RADIO_DESK_PYTHON || 'python';
 const { join } = require('node:path');
+const bridge=join(__dirname,'radio_bridge.py');
 const { pathToFileURL } = require('node:url');
 const { unpack, latestOnly, validate } = require('./frame-pipe.cjs');
 const demoFrame = require('./demo.js');
+const {validateScan,bandAxis,demoScanner}=require('./scan-model.js');
+const {scanEvents}=require('./scan-protocol.cjs');
+const {defaults,validateAudio,validateMix,validDevice}=require('./audio-model.js');
+const {service:savedChannels}=require('./saved-channels.cjs');
 
 const url = 'radio-desk://app/index.html';
-const assets = new Set(['/index.html','/renderer.js','/charts.js','/demo.js','/app.css']);
+const assets = new Set(['/index.html','/renderer.js','/charts.js','/demo.js','/app.css','/catalogue.js','/scan-model.js','/scan-ui.js','/audio-model.js','/audio-ui.js','/audio-viz.js','/saved-ui.js','/fm-ui.js']);
 protocol.registerSchemesAsPrivileged([{scheme:'radio-desk', privileges:{standard:true, secure:true, supportFetchAPI:true}}]);
 const bench = process.argv.includes('--bench');
 const liveTest = process.argv.includes('--live-test');
 const test = bench || liveTest;
 let window, port, mailbox, producer, interval, quitting = false;
-let documentId = 0;
+let documentId = 0, manualAudio=false;
 let produced = 0, drawn = 0, signalFrames = 0, t0, stats = [], ages = [], run = 0, chain = Promise.resolve();
 
 const status = (message, phase) => { if (window && !window.isDestroyed()) window.webContents.send('radio:status', {message, phase}); };
+const report = event => { if (window && !window.isDestroyed()) window.webContents.send('radio:scan-event',event); };
+const audioEvent = event => { if(window && !window.isDestroyed()) window.webContents.send('radio:audio-event',event); };
+const runAudioCommand = args => execPython(python(),['-u',bridge,...args],{timeout:8000,maxBuffer:64*1024,windowsHide:true});
+function sendAudio(command) {
+  if(!manualAudio || !producer?.stdin.writable) return false;
+  if(producer.stdin.writableLength>4096) return false;
+  producer.stdin.write(JSON.stringify(command)+'\n');
+  return true;
+}
 const transaction = fn => { const value = chain.then(fn); chain = value.catch(() => {}); return value; };
 
 async function stop() {
   const child = producer;
   producer = null;
+  manualAudio=false;
   clearInterval(interval); interval = null;
   mailbox?.reset();
   if (child && child.exitCode === null && child.signalCode === null) {
@@ -47,6 +66,7 @@ async function disconnect(expectedPort) {
 
 async function start(raw, isCurrent) {
   const settings = validate(raw);
+  const mix=validateAudio(raw.monitor??defaults);
   if (!port) throw Error('Display not connected');
   await stop();
   if (!isCurrent()) throw Error('Display disconnected');
@@ -54,7 +74,7 @@ async function start(raw, isCurrent) {
   produced=drawn=signalFrames=0; t0=undefined; stats=[]; ages=[];
   mailbox.reset();
   const span = settings.mode === 'WFM' ? 256 : 240;
-  port.postMessage({type:'reset', run:id, hz:settings.hz, span});
+  port.postMessage({type:'reset', run:id, hz:settings.hz, span,mode:settings.mode,demo:settings.source==='demo'});
   function publish(buffer) {
     if (!produced++) status(settings.source==='live' ? 'Receiving from RTL-SDR' : 'Synthetic demo · no USB tuner', 'running');
     mailbox.push({type:'frame', run:id, sent:Date.now(), buffer});
@@ -68,22 +88,75 @@ async function start(raw, isCurrent) {
     }, bench ? 8 : Math.round(1000/settings.fps));
   } else {
     status('Opening RTL-SDR…','starting');
-    const child = spawn(process.env.RADIO_DESK_PYTHON || 'python', ['-u',join(__dirname,'radio_bridge.py'),
-      String(settings.hz),settings.mode,String(settings.fps),settings.audio?'1':'0'], {windowsHide:true, stdio:['pipe','pipe','pipe']});
-    producer=child;
+    const child = spawn(python(), ['-u',bridge,
+      String(settings.hz),settings.mode,String(settings.fps),settings.audio?'1':'0',JSON.stringify(mix)], {windowsHide:true, stdio:['pipe','pipe','pipe']});
+    producer=child;manualAudio=true;
     let errors='';
     child.stdin.on('error', () => {});
-    child.stderr.on('data', data => { errors=(errors+data.toString()).slice(-2048); });
+    child.stderr.on('data',scanEvents(event=>{
+      if(producer!==child && event.type!=='recording') return;
+      if(event.type==='audio') audioEvent(event);
+      if(event.type==='recording') audioEvent(event);
+      if(event.type==='error') errors=event.message;
+    },line=>{errors=line;}));
     child.stdout.on('data', unpack(buffer => { if (producer===child) publish(buffer); }));
     child.on('error', error => { if (producer===child) { status(error.message,'error'); if(test) finish(false); } });
     child.on('close', code => {
       if (producer===child) {
-        producer=null;
+        producer=null;manualAudio=false;
         const message=errors.trim() || `Radio process exited (${code})`;
         console.error(message); status(message,'error'); if(test) finish(false);
       }
     });
   }
+}
+
+async function startScan(raw, isCurrent) {
+  const settings=validateScan(raw);
+  if(!port) throw Error('Display not connected');
+  await stop();
+  if(!isCurrent() || !port) throw Error('Display disconnected');
+  report({type:'hits',hits:[],sweep:0});
+  let signature='', completion='Scan complete';
+  const axis=event=>{
+    const key=`${event.hz}/${event.span}/${event.mode}`;
+    if(key===signature) return;
+    signature=key; mailbox.reset();
+    port.postMessage({...event,type:'reset',run:++run,demo:settings.source==='demo'});
+  };
+  const publish=buffer=>mailbox.push({type:'frame',run,sent:Date.now(),buffer});
+  status(settings.source==='demo'?'Starting synthetic scanner…':'Opening RTL-SDR for band scan…','starting');
+  if (settings.source==='demo') {
+    const tick=demoScanner(settings,{publish,axis,report,status:message=>status(message,'running'),done:message=>{
+      clearInterval(interval); interval=null; status(message,'idle');
+    }});
+    interval=setInterval(()=>tick(performance.now()),Math.round(1000/settings.fps));
+    return;
+  }
+  axis(bandAxis(settings));
+  const {operation,band,threshold,start,stop:stopHz,mode,fps,audio}=settings;
+  const request={operation,band,threshold,start,stop:stopHz,mode,fps,audio};
+  const child=spawn(process.env.RADIO_DESK_PYTHON || 'python',['-u',join(__dirname,'radio_bridge.py'),'--scan',JSON.stringify(request)],
+    {windowsHide:true,stdio:['pipe','pipe','pipe']});
+  producer=child;
+  let errors='';
+  child.stdin.on('error',()=>{});
+  child.stdout.on('data',unpack(buffer=>{if(producer===child) publish(buffer);}));
+  const consume=scanEvents(event=>{
+    if (producer!==child) return;
+    if (event.type==='axis') axis(event);
+    if (event.type==='hits') {report(event);status(`Sweep ${event.sweep} · ${event.hits.length} signals`,'running');}
+    if (event.type==='status') status(event.message,'running');
+    if (event.type==='done') completion=event.message;
+    if (event.type==='error') errors=event.message;
+  },line=>{errors=line;});
+  child.stderr.on('data',consume);
+  child.on('error',error=>{errors=error.message;});
+  child.on('close',code=>{
+    if(producer!==child) return;
+    producer=null;
+    status(code===0?completion:errors||`Scan process exited (${code})`,code===0?'idle':'error');
+  });
 }
 
 const p95 = list => list.length ? [...list].sort((a,b)=>a-b)[Math.floor((list.length-1)*.95)] : null;
@@ -99,13 +172,13 @@ async function finish(ready) {
   app.exit(ready && signalFrames > 0 && drawn >= (bench ? 90 : 35) && report.drawP95ms < 12 ? 0 : 1);
 }
 
-function bind(channel, handler) {
+function bind(channel, handler, enqueue=transaction) {
   ipcMain.handle(channel, (event,...args) => {
     const frame = event.senderFrame;
     if (window.isDestroyed() || event.sender!==window.webContents || frame?.url!==url || frame.parent) throw Error('Invalid IPC sender');
     const id = documentId;
     const isCurrent = () => id===documentId && event.senderFrame===frame && !frame.isDestroyed();
-    return transaction(() => {
+    return enqueue(() => {
       if (!isCurrent()) throw Error('Display disconnected');
       return handler({frame, isCurrent}, ...args);
     });
@@ -162,6 +235,64 @@ app.whenReady().then(() => {
     }
   });
   bind('radio:start', ({isCurrent}, settings) => start(settings, isCurrent));
+  bind('radio:scan', ({isCurrent},settings) => startScan(settings,isCurrent));
+  const saved=savedChannels({python,home:process.env.RADIO_DESK_HOME || join(process.env.LOCALAPPDATA || join(app.getPath('home'),'AppData','Local'),'RadioDesk'),
+    pick:async()=>{
+      const result=await dialog.showSaveDialog(window,{title:'Export SDR++ bookmarks',defaultPath:'Radio Desk bookmarks.json',
+        filters:[{name:'SDR++ bookmarks',extensions:['json']}]});
+      return result.canceled?undefined:result.filePath;
+    }});
+  // Keep bookmark mutations in order without making Stop wait on a save dialog.
+  let savedQueue=Promise.resolve();
+  bind('radio:saved-channels',({isCurrent},request)=>saved(request,isCurrent),fn=>{
+    const result=savedQueue.then(fn);
+    savedQueue=result.catch(()=>{});
+    return result;
+  });
+  // Nearby FM reads the local directory; run it outside the receiver queue so a
+  // refresh can never delay Stop or tuning. One lookup at a time; the refresh
+  // deadline allows the legacy provider downloads to finish.
+  let fmActive=false;
+  const runFM=promisify(execFile);
+  bind('radio:nearby-fm',async(_sender,raw)=>{
+    if(!raw || typeof raw!=='object' || Array.isArray(raw)) throw Error('Invalid station directory request.');
+    const zip=raw.zip===''?undefined:raw.zip;
+    if(Object.keys(raw).some(key=>!['zip','radius','refresh'].includes(key)) ||
+       (raw.refresh!==true && raw.refresh!==false) ||
+       (zip!==undefined && !(typeof zip==='string' && /^[0-9]{5}$/.test(zip))) ||
+       (raw.radius!==undefined && !(typeof raw.radius==='number' && Number.isFinite(raw.radius) && raw.radius>=1 && raw.radius<=150)))
+      throw Error('Invalid station directory request.');
+    if(fmActive) throw Error('A station directory lookup is already running.');
+    const args=['-u',join(__dirname,'fm_directory.py')];
+    if(zip!==undefined) args.push('--zip',zip);
+    if(raw.radius!==undefined) args.push('--radius',String(raw.radius));
+    if(raw.refresh) args.push('--refresh');
+    fmActive=true;
+    try {
+      const {stdout}=await runFM(python(),args,{timeout:raw.refresh?120000:8000,
+        maxBuffer:8*1024*1024,encoding:'utf8',windowsHide:true});
+      const reply=JSON.parse(stdout);
+      if(!reply || typeof reply!=='object' || Array.isArray(reply) || reply.error) throw Error('directory');
+      return reply;
+    } catch {
+      throw Error('Could not read the station directory. Check the Python setup.');
+    } finally { fmActive=false; }
+  },fn=>fn());
+  bind('radio:audio-devices',async()=>JSON.parse((await runAudioCommand(['--audio-devices'])).stdout));
+  bind('radio:audio-mix',(_sender,value)=>sendAudio({type:'audio',...validateMix(value)}));
+  bind('radio:record',(_sender,enabled)=>{
+    if(typeof enabled!=='boolean' || !sendAudio({type:'record',enabled})) throw Error('Start live playback before recording.');
+  });
+  bind('radio:speaker-test',async(_sender,value)=>{
+    if(!value || !validDevice(value.device) || !Number.isFinite(value.volume) || value.volume<0 || value.volume>1) throw Error('Invalid speaker settings');
+    await runAudioCommand(['--speaker-test',JSON.stringify({device:value.device,volume:value.volume})]);
+  });
+  bind('radio:recordings',async()=>{
+    const home=process.env.RADIO_DESK_HOME || join(process.env.LOCALAPPDATA || join(app.getPath('home'),'AppData','Local'),'RadioDesk');
+    const folder=join(home,'Scans','Recordings');
+    await mkdir(folder,{recursive:true});
+    const error=await shell.openPath(folder);if(error)throw Error(error);
+  });
   bind('radio:stop', stop);
   void window.loadURL(url);
 });

@@ -190,8 +190,9 @@ app.whenReady().then(() => {
     if (request.method!=='GET' || target.host!=='app' || !assets.has(target.pathname)) return new Response(null,{status:404});
     return net.fetch(pathToFileURL(join(__dirname,target.pathname.slice(1))).href);
   });
+  const harness = /e2e-.*\.cjs$/.test(process.argv[1] || '');
   window=new BrowserWindow({width:1320,height:920,minWidth:860,minHeight:700,backgroundColor:'#0b1220',
-    title:'Radio Desk · Electron',webPreferences:{preload:join(__dirname,'preload.cjs'),contextIsolation:true,sandbox:true,nodeIntegration:false}});
+    title:harness?'Radio Desk · test harness':'Radio Desk · Electron',webPreferences:{preload:join(__dirname,'preload.cjs'),contextIsolation:true,sandbox:true,nodeIntegration:false}});
   window.webContents.setWindowOpenHandler(() => ({action:'deny'}));
   window.webContents.on('will-navigate', event => event.preventDefault());
   const rendererGone = () => {

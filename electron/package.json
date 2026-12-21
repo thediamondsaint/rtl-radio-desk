@@ -3,6 +3,6 @@
   "version": "0.1.0",
   "private": true,
   "main": "main.cjs",
-  "scripts": {"start":"electron .", "test":"node --test frame-pipe.test.cjs demo.test.cjs scan-model.test.cjs audio-model.test.cjs saved-channels.test.cjs", "e2e":"electron ./e2e-scan.cjs && electron ./e2e-audio.cjs && electron ./e2e-saved-channels.cjs && electron ./e2e-fm.cjs && electron ./e2e-fm-ipc.cjs", "pages":"node build-pages.cjs", "pages:check":"node build-pages.cjs --check", "bench":"electron . --bench", "live-test":"electron . --live-test"},
+  "scripts": {"start":"electron .", "test":"node --test frame-pipe.test.cjs demo.test.cjs scan-model.test.cjs audio-model.test.cjs saved-channels.test.cjs", "e2e":"electron ./e2e-tabs.cjs && electron ./e2e-scan.cjs && electron ./e2e-audio.cjs && electron ./e2e-saved-channels.cjs && electron ./e2e-fm.cjs && electron ./e2e-fm-ipc.cjs", "pages":"node build-pages.cjs", "pages:check":"node build-pages.cjs --check", "bench":"electron . --bench", "live-test":"electron . --live-test"},
   "devDependencies": {"electron":"45.8.2"}
 }

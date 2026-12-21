@@ -10,6 +10,56 @@ const show = (message,phase) => {
 const presets = {WFM:98.5,NFM:446,AM:121.5};
 let worker, monitor, frozen=false, manual=false, manualAudible=false;
 
+// Tabs: the shared chart dock is moved into whichever view needs it, so the
+// worker keeps its OffscreenCanvas while the layout stays one tab at a time.
+const tabs = {
+  monitor: {panel:'tab-monitor', button:'tab-button-monitor', open:[], charts:true},
+  scanner: {panel:'tab-scanner', button:'tab-button-scanner', open:['band-scanner'], charts:true},
+  audio: {panel:'tab-audio', button:'tab-button-audio', open:['audio-monitor'], charts:true},
+  library: {panel:'tab-library', button:'tab-button-library', open:['saved-channels','nearby-fm-panel'], charts:false},
+};
+let activeTab='monitor';
+function showTab(name) {
+  const def=tabs[name];
+  if(!def) return;
+  activeTab=name;
+  for(const [key,entry] of Object.entries(tabs)) {
+    const selected=key===name;
+    $(entry.panel).hidden=!selected;
+    $(entry.button).setAttribute('aria-selected',String(selected));
+    $(entry.button).tabIndex=selected?0:-1;
+    // The details elements keep their existing toggles and JS hooks.
+    for(const id of entry.open) $(id).open=selected;
+  }
+  // Move the shared chart dock into the active view. It stays in the document
+  // (hidden) on views without charts so the canvases keep their offscreen
+  // contexts and the ResizeObserver can report the new size on return.
+  const dock=$('chart-dock');
+  const slot=def.charts?$(def.panel).querySelector('.chart-slot'):null;
+  if(slot && slot!==dock) slot.append(dock);
+  dock.hidden=!slot;
+  $(def.panel).scrollTop=0;
+}
+function initTabs() {
+  const names=Object.keys(tabs);
+  for(const [name,def] of Object.entries(tabs)) {
+    const button=$(def.button);
+    button.addEventListener('click',()=>showTab(name));
+    button.addEventListener('keydown',event=>{
+      const step=event.key==='ArrowRight'?1:event.key==='ArrowLeft'?-1:0;
+      if(!step) return;
+      event.preventDefault();
+      const next=names[(names.indexOf(activeTab)+step+names.length)%names.length];
+      showTab(next);$(tabs[next].button).focus();
+    });
+    // Opening a panel's details directly (keyboard or a script) mirrors the tab.
+    for(const id of def.open) $(id).addEventListener('toggle',()=>{
+      if($(id).open && activeTab!==name) showTab(name);
+    });
+  }
+  showTab('monitor');
+}
+
 function browserDemo() {
   const {port1,port2}=new MessageChannel();
   let timer, run=0, busy=false, pending=null, report=()=>{};
@@ -102,6 +152,7 @@ function init() {
   installBandScanner(scanner,action,setFreeze,settings,tune);
   installSavedChannels(api.savedChannels,tune,()=>({hz:Math.round($('frequency').valueAsNumber*1e6),mode:$('mode').value}));
   installNearbyFM(api,tune);
+  initTabs();
   function step(direction) {
     const field=$('frequency'), hz=Math.round(field.valueAsNumber*1e6);
     if(!Number.isFinite(hz)) {field.reportValidity();return;}

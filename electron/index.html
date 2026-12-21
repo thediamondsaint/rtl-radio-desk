@@ -19,6 +19,23 @@
 <button type="button" id="stop" aria-label="Stop receiver" title="Stop receiver"><span aria-hidden="true">■</span></button>
 <button type="button" id="freeze" aria-label="Freeze charts" title="Freeze charts, keep receiver running" aria-pressed="false"><span aria-hidden="true">Ⅱ</span></button>
 </div></form>
+<nav class="tabs" role="tablist" aria-label="Radio Desk views">
+<button role="tab" class="tab" id="tab-button-monitor" aria-controls="tab-monitor" aria-selected="true" tabindex="0">Monitor</button>
+<button role="tab" class="tab" id="tab-button-scanner" aria-controls="tab-scanner" aria-selected="false" tabindex="-1">Scanner</button>
+<button role="tab" class="tab" id="tab-button-audio" aria-controls="tab-audio" aria-selected="false" tabindex="-1">Audio</button>
+<button role="tab" class="tab" id="tab-button-library" aria-controls="tab-library" aria-selected="false" tabindex="-1">Library</button>
+</nav>
+<div class="tabpanels">
+<section class="tabpanel" role="tabpanel" id="tab-monitor" aria-labelledby="tab-button-monitor" tabindex="0">
+<div class="chart-slot">
+<div id="chart-dock">
+<section class="panel spectrum"><h2><span class="chart-label"><span class="ordinal">01</span> RF spectrum</span><span class="subtitle">Relative power · dBFS</span></h2><canvas id="spectrum" aria-label="Live RF spectrum"></canvas></section>
+<section class="panel waterfall"><h2><span class="chart-label"><span class="ordinal">02</span> RF waterfall</span><span class="subtitle waterfall-key"><i aria-hidden="true"></i> Newest at the bottom</span></h2><canvas id="waterfall" aria-label="RF waterfall history"></canvas></section>
+<section class="panel waveform"><h2><span class="chart-label"><span class="ordinal">03</span> Audio waveform</span><span class="subtitle">Demodulated PCM · pre-volume</span></h2><canvas id="waveform" aria-label="Live audio waveform"></canvas></section>
+</div>
+</div>
+</section>
+<section class="tabpanel" role="tabpanel" id="tab-scanner" aria-labelledby="tab-button-scanner" tabindex="0" hidden>
 <details class="scan-panel" id="band-scanner">
 <summary><strong>Band scanner</strong><span id="scan-summary">Browse bands or find signals</span></summary>
 <form id="scan-tools" aria-label="Band scanner">
@@ -31,6 +48,9 @@
 <div class="scan-detail"><span id="scan-description"></span><label>Quick tune<select id="shortcuts"></select></label></div>
 <div class="hit-scroll"><table><thead><tr><th>Frequency</th><th>Mode</th><th>Signal</th><th>Channel</th></tr></thead><tbody id="scan-results"></tbody></table></div>
 </details>
+<div class="chart-slot"></div>
+</section>
+<section class="tabpanel" role="tabpanel" id="tab-audio" aria-labelledby="tab-button-audio" tabindex="0" hidden>
 <details class="audio-panel" id="audio-monitor">
 <summary><strong>Audio monitor</strong><span>Levels · spectrum · graphic EQ · recording</span></summary>
 <div class="audio-inner">
@@ -54,6 +74,9 @@
 </div>
 <div class="audio-actions"><button id="record-audio" aria-pressed="false" type="button">● Record WAV</button><button id="open-recordings" type="button">Open recordings</button><span role="status" id="audio-message"></span></div>
 </div></details>
+<div class="chart-slot"></div>
+</section>
+<section class="tabpanel" role="tabpanel" id="tab-library" aria-labelledby="tab-button-library" tabindex="0" hidden>
 <details class="scan-panel" id="saved-channels">
 <summary><strong>Saved channels</strong><span id="saved-summary">Browse bookmarks or save the current tuning</span></summary>
 <div class="scan-detail" id="saved-tools">
@@ -74,9 +97,8 @@
 <summary><strong>Nearby FM</strong><span>Licensed transmitters around a ZIP code</span></summary>
 <div id="nearby-fm"></div>
 </details>
-<section class="panel spectrum"><h2><span class="chart-label"><span class="ordinal">01</span> RF spectrum</span><span class="subtitle">Relative power · dBFS</span></h2><canvas id="spectrum" aria-label="Live RF spectrum"></canvas></section>
-<section class="panel waterfall"><h2><span class="chart-label"><span class="ordinal">02</span> RF waterfall</span><span class="subtitle waterfall-key"><i aria-hidden="true"></i> Newest at the bottom</span></h2><canvas id="waterfall" aria-label="RF waterfall history"></canvas></section>
-<section class="panel waveform"><h2><span class="chart-label"><span class="ordinal">03</span> Audio waveform</span><span class="subtitle">Demodulated PCM · pre-volume</span></h2><canvas id="waveform" aria-label="Live audio waveform"></canvas></section>
+</section>
+</div>
 <footer><span id="details">Single tuner · displays follow the tuned channel</span><span id="metrics">Waiting for frames</span></footer>
 <nav id="web-links" aria-label="Project links" hidden><a href="https://github.com/thediamondsaint/rtl-radio-desk/tree/main/electron">Electron source &amp; setup</a><a href="legacy.html">Legacy Tkinter feature tour</a></nav>
 </main></body></html>

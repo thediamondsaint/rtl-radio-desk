@@ -14,6 +14,10 @@ Select **RTL-SDR · live**, enter a frequency, choose an analog mode (WFM, NFM, 
 
 [GitHub Pages](https://thediamondsaint.github.io/rtl-radio-desk/) runs the same UI and drawing worker with synthetic frames only; it does not access USB or play receiver audio. Edit the UI in `electron/`, generate the band manifest with `python electron/build-catalogue.py` from the repo root if `band_plan.py` changes, then run `npm run pages` in `electron/` to update the public assets. `npm run pages:check` catches UI drift. The former showcase is preserved at `/legacy.html` on the project site.
 
+## Views
+
+The interface is four tabs under the receiver toolbar, which stays available everywhere: **Monitor** (RF spectrum, RF waterfall, PCM waveform), **Scanner** (band tools and results with the RF charts), **Audio** (levels, audio spectrum and waterfall, EQ, recording), and **Library** (saved channels and Nearby FM). The shared chart canvases move with the tab, so switching views never restarts capture. Arrow keys move between tabs.
+
 ## Band scanner
 
 Open **Band scanner** to filter the shared 40-band catalogue by category, choose a custom frequency range, or tune a shortcut. **Scan once** shows detections above the selected threshold and saves a local CSV for live scans; **Live sweep** continuously displays the full band; **Smart hunt** alternates between sweeping and briefly listening to detected activity. Click a result frequency to listen directly. All three workflows have a synthetic mode for testing without a tuner. The main toolbar's Stop button ends whichever operation owns the receiver.

@@ -85,9 +85,12 @@ function installSavedChannels(request,tune,current) {
     });
   });
   filter.addEventListener('input',render);
-  panel.addEventListener('toggle',()=>{
-    if (panel.open && request) void work(async()=>{status.textContent='Loading saved channels…';await refresh();status.textContent='';});
-  });
+  let loaded=false;
+  function show() {
+    if (loaded || !request) return;
+    loaded=true;
+    void work(async()=>{status.textContent='Loading saved channels…';await refresh();status.textContent='';});
+  }
   save.addEventListener('click',()=>void work(async()=>{
     const value=current();
     if (!Number.isInteger(value.hz) || value.hz<500000 || value.hz>1766000000) {
@@ -102,4 +105,5 @@ function installSavedChannels(request,tune,current) {
     if (!canceled) status.textContent=count?`Exported ${count} bookmark${count===1?'':'s'}.`:'No bookmarks to export.';
   }));
   if (!request) render();
+  return {show,refresh,render};
 }

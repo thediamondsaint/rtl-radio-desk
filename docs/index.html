@@ -1,104 +1,196 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'">
-<meta name="description" content="Radio Desk Electron: an interactive RF spectrum, waterfall, and audio waveform for RTL-SDR. Try the synthetic demo without a dongle.">
-<title>Radio Desk · Electron</title><link rel="stylesheet" href="app.css"><script src="demo.js" defer></script><script src="catalogue.js" defer></script><script src="scan-model.js" defer></script><script src="scan-ui.js" defer></script><script src="audio-model.js" defer></script><script src="audio-ui.js" defer></script><script src="saved-ui.js" defer></script><script src="fm-ui.js" defer></script><script src="renderer.js" defer></script></head>
-<body><main>
-<header class="masthead"><div><div class="eyebrow">RADIO DESK / ELECTRON</div><h1>RF Monitor</h1><p>Live spectrum, waterfall, and demodulated audio.</p></div><div id="status" class="status" role="status">Receiver idle</div></header>
-<div class="notice" id="source-note">Choose the synthetic demo to explore without a tuner.</div>
-<form id="controls" aria-label="Receiver controls">
-<label id="source-label">Source<select id="source"><option value="demo">Synthetic demo</option><option value="live">RTL-SDR · live</option></select></label>
-<label id="preset-label">Demo signal<select id="preset"><option value="WFM">FM broadcast</option><option value="NFM">Narrowband voice</option><option value="AM">Airband AM</option></select></label>
-<div class="frequency-controls"><button id="tune-down" aria-label="Step frequency down" title="Step frequency down" type="button">−</button><label>Frequency · MHz<input id="frequency" type="number" value="98.5" min="0.5" max="1766" step="0.000001" required></label><button id="tune-up" aria-label="Step frequency up" title="Step frequency up" type="button">+</button></div>
-<label>Step · kHz<select id="tuning-step"><option value="auto">Auto</option><option>0.1</option><option>1</option><option>5</option><option>8.33</option><option>10</option><option>12.5</option><option>25</option><option>100</option><option>200</option></select></label>
-<label>Mode<select id="mode"><option>WFM</option><option>NFM</option><option>AM</option><option>USB</option><option>LSB</option><option>CW</option></select></label>
-<label>Refresh rate<select id="fps"><option value="10">10 fps</option><option value="20">20 fps</option><option selected value="30">30 fps</option><option value="60">60 fps</option></select></label>
-<label class="audio" id="audio-label"><input id="audio" type="checkbox">Play audio</label>
-<div class="buttons">
-<button class="primary" type="submit" id="start" aria-label="Start or apply receiver settings" title="Start or apply receiver settings"><span aria-hidden="true">▶</span></button>
-<button type="button" id="stop" aria-label="Stop receiver" title="Stop receiver"><span aria-hidden="true">■</span></button>
-<button type="button" id="freeze" aria-label="Freeze charts" title="Freeze charts, keep receiver running" aria-pressed="false"><span aria-hidden="true">Ⅱ</span></button>
-</div></form>
-<nav class="tabs" role="tablist" aria-label="Radio Desk views">
-<button role="tab" class="tab" id="tab-button-monitor" aria-controls="tab-monitor" aria-selected="true" tabindex="0">Monitor</button>
-<button role="tab" class="tab" id="tab-button-scanner" aria-controls="tab-scanner" aria-selected="false" tabindex="-1">Scanner</button>
-<button role="tab" class="tab" id="tab-button-audio" aria-controls="tab-audio" aria-selected="false" tabindex="-1">Audio</button>
-<button role="tab" class="tab" id="tab-button-library" aria-controls="tab-library" aria-selected="false" tabindex="-1">Library</button>
+<meta name="description" content="Radio Desk: an RTL-SDR receiver for Windows with a live spectrum, waterfall, band scanner, audio monitor, aircraft radar and sensors.">
+<title>Radio Desk</title>
+<link rel="stylesheet" href="app.css">
+<script src="demo.js" defer></script><script src="catalogue.js" defer></script><script src="scan-model.js" defer></script><script src="scan-ui.js" defer></script>
+<script src="audio-model.js" defer></script><script src="audio-ui.js" defer></script><script src="saved-ui.js" defer></script><script src="fm-ui.js" defer></script>
+<script src="radar-model.js" defer></script><script src="radar-ui.js" defer></script><script src="sensor-model.js" defer></script><script src="sensor-ui.js" defer></script>
+<script src="palette.js" defer></script><script src="renderer.js" defer></script></head>
+<body>
+<a class="skip-link" href="#tab-monitor">Skip to monitor</a>
+<main id="app">
+<header class="appbar">
+  <div class="brand"><span class="mark" aria-hidden="true"></span><span class="brand-text"><strong>Radio Desk</strong><span id="details">Single tuner</span></span></div>
+  <div class="appbar-right">
+    <button type="button" class="ghost" id="palette-open" aria-keyshortcuts="Control+K" title="Command palette (Ctrl+K)">Commands <kbd>Ctrl</kbd><kbd>K</kbd></button>
+    <div id="status" class="chip" role="status" aria-live="polite" data-phase="idle">Receiver idle</div>
+  </div>
+</header>
+
+<section class="toolbar" aria-label="Receiver controls">
+  <form id="controls" class="controls">
+    <label class="field"><span>Source</span><select id="source"><option value="demo">Synthetic demo</option><option value="live">RTL-SDR · live</option></select></label>
+    <label class="field" id="preset-label"><span>Demo signal</span><select id="preset"><option value="WFM">FM broadcast</option><option value="NFM">Narrowband voice</option><option value="AM">Airband AM</option></select></label>
+    <div class="field frequency-controls"><span>Frequency <em>MHz</em></span>
+      <div class="stepper">
+        <button type="button" id="tune-down" aria-label="Step frequency down" title="Step down (−)">−</button>
+        <input id="frequency" type="number" value="98.5" min="0.5" max="1766" step="0.000001" inputmode="decimal" aria-label="Frequency in megahertz" required>
+        <button type="button" id="tune-up" aria-label="Step frequency up" title="Step up (+)">+</button>
+      </div>
+    </div>
+    <label class="field"><span>Step <em>kHz</em></span><select id="tuning-step"><option value="auto">Auto</option><option>0.1</option><option>1</option><option>5</option><option>8.33</option><option>10</option><option>12.5</option><option>25</option><option>100</option><option>200</option></select></label>
+    <label class="field"><span>Mode</span><select id="mode"><option>WFM</option><option>NFM</option><option>AM</option><option>USB</option><option>LSB</option><option>CW</option></select></label>
+    <label class="field"><span>Refresh</span><select id="fps"><option value="10">10 fps</option><option value="20">20 fps</option><option selected value="30">30 fps</option><option value="60">60 fps</option></select></label>
+    <label class="field check" id="audio-label"><input id="audio" type="checkbox"><span>Play audio</span></label>
+  </form>
+  <div class="transport" role="group" aria-label="Playback">
+    <button class="icon primary" type="button" id="start" aria-label="Start receiver" aria-keyshortcuts="Space" title="Start / restart (Space)"><span aria-hidden="true">▶</span></button>
+    <button class="icon" type="button" id="stop" aria-label="Stop receiver" title="Stop"><span aria-hidden="true">■</span></button>
+    <button class="icon" type="button" id="freeze" aria-label="Freeze charts" aria-pressed="false" aria-keyshortcuts="F" title="Freeze charts, keep receiving (F)"><span aria-hidden="true">Ⅱ</span></button>
+  </div>
+</section>
+
+<nav class="tabs" role="tablist" aria-label="Views">
+  <button role="tab" class="tab" id="tab-button-monitor" aria-controls="tab-monitor" aria-selected="true" tabindex="0"><span aria-hidden="true">1</span>Monitor</button>
+  <button role="tab" class="tab" id="tab-button-scanner" aria-controls="tab-scanner" aria-selected="false" tabindex="-1"><span aria-hidden="true">2</span>Scanner</button>
+  <button role="tab" class="tab" id="tab-button-audio" aria-controls="tab-audio" aria-selected="false" tabindex="-1"><span aria-hidden="true">3</span>Audio</button>
+  <button role="tab" class="tab" id="tab-button-radar" aria-controls="tab-radar" aria-selected="false" tabindex="-1"><span aria-hidden="true">4</span>Radar</button>
+  <button role="tab" class="tab" id="tab-button-sensors" aria-controls="tab-sensors" aria-selected="false" tabindex="-1"><span aria-hidden="true">5</span>Sensors</button>
+  <button role="tab" class="tab" id="tab-button-library" aria-controls="tab-library" aria-selected="false" tabindex="-1"><span aria-hidden="true">6</span>Library</button>
 </nav>
+
 <div class="tabpanels">
 <section class="tabpanel" role="tabpanel" id="tab-monitor" aria-labelledby="tab-button-monitor" tabindex="0">
-<div class="chart-slot">
-<div id="chart-dock">
-<section class="panel spectrum"><h2><span class="chart-label"><span class="ordinal">01</span> RF spectrum</span><span class="subtitle">Relative power · dBFS</span></h2><canvas id="spectrum" aria-label="Live RF spectrum"></canvas></section>
-<section class="panel waterfall"><h2><span class="chart-label"><span class="ordinal">02</span> RF waterfall</span><span class="subtitle waterfall-key"><i aria-hidden="true"></i> Newest at the bottom</span></h2><canvas id="waterfall" aria-label="RF waterfall history"></canvas></section>
-<section class="panel waveform"><h2><span class="chart-label"><span class="ordinal">03</span> Audio waveform</span><span class="subtitle">Demodulated PCM · pre-volume</span></h2><canvas id="waveform" aria-label="Live audio waveform"></canvas></section>
-</div>
-</div>
+  <div class="chart-slot"><div id="chart-dock">
+    <section class="panel"><h2><span class="chart-label"><span class="ordinal">01</span> RF spectrum</span><span class="subtitle" id="spectrum-meta">hover to inspect · click to tune</span></h2><canvas id="spectrum" aria-label="Live RF spectrum"></canvas></section>
+    <section class="panel"><h2><span class="chart-label"><span class="ordinal">02</span> RF waterfall</span><span class="subtitle waterfall-key"><i aria-hidden="true"></i> Newest at the bottom · centre line = tuned</span></h2><canvas id="waterfall" aria-label="RF waterfall history"></canvas></section>
+    <section class="panel"><h2><span class="chart-label"><span class="ordinal">03</span> Audio waveform</span><span class="subtitle">Demodulated PCM · pre-volume</span></h2><canvas id="waveform" aria-label="Live audio waveform"></canvas></section>
+  </div></div>
 </section>
+
 <section class="tabpanel" role="tabpanel" id="tab-scanner" aria-labelledby="tab-button-scanner" tabindex="0" hidden>
-<details class="scan-panel" id="band-scanner">
-<summary><strong>Band scanner</strong><span id="scan-summary">Browse bands or find signals</span></summary>
-<form id="scan-tools" aria-label="Band scanner">
-<label>Category<select id="category"></select></label><label class="band-picker">Band<select id="band"></select></label>
-<label>Min. above floor · dB<input id="threshold" type="number" min="0.1" max="60" step="0.1" value="7" required></label>
-<div id="custom-range" hidden><label>Start · MHz<input id="scan-start" type="number" min="0.5" max="1766" step="0.000001" value="144"></label><label>Stop · MHz<input id="scan-stop" type="number" min="0.5" max="1766" step="0.000001" value="148"></label>
-<label>Mode<select id="scan-mode"><option>NFM</option><option>WFM</option><option>AM</option><option>USB</option><option>LSB</option><option>CW</option></select></label></div>
-<div class="scan-buttons"><button type="submit" value="scan">Scan once</button><button type="submit" value="sweep">Live sweep</button><button type="submit" value="hunt">Smart hunt</button></div>
-</form>
-<div class="scan-detail"><span id="scan-description"></span><label>Quick tune<select id="shortcuts"></select></label></div>
-<div class="hit-scroll"><table><thead><tr><th>Frequency</th><th>Mode</th><th>Signal</th><th>Channel</th></tr></thead><tbody id="scan-results"></tbody></table></div>
-</details>
-<div class="chart-slot"></div>
+  <section class="panel card" id="band-scanner" aria-label="Band scanner">
+    <form id="scan-tools" class="controls" aria-label="Band scanner">
+      <label class="field"><span>Category</span><select id="category"></select></label>
+      <label class="field band-picker"><span>Band</span><select id="band"></select></label>
+      <label class="field"><span>Min. above floor <em>dB</em></span><input id="threshold" type="number" min="0.1" max="60" step="0.1" value="7" required></label>
+      <label class="field" id="custom-range" hidden><span>Start <em>MHz</em></span><input id="scan-start" type="number" min="0.5" max="1766" step="0.000001" value="144"></label>
+      <label class="field" id="custom-stop" hidden><span>Stop <em>MHz</em></span><input id="scan-stop" type="number" min="0.5" max="1766" step="0.000001" value="148"></label>
+      <label class="field" id="custom-mode" hidden><span>Mode</span><select id="scan-mode"><option>NFM</option><option>WFM</option><option>AM</option><option>USB</option><option>LSB</option><option>CW</option></select></label>
+      <div class="buttons">
+        <button type="submit" class="primary" value="scan">Scan once</button>
+        <button type="submit" value="sweep">Live sweep</button>
+        <button type="submit" value="hunt">Smart hunt</button>
+      </div>
+    </form>
+    <p class="hint" id="scan-description"></p>
+    <div class="card-row"><label class="field"><span>Quick tune</span><select id="shortcuts"></select></label><span class="hint" id="scan-summary">Browse bands or find signals</span></div>
+    <div class="table-wrap"><table aria-describedby="scan-summary"><caption class="sr-only">Detected signals</caption><thead><tr><th scope="col">Frequency</th><th scope="col">Mode</th><th scope="col" class="num">Signal</th><th scope="col">Channel</th></tr></thead><tbody id="scan-results"><tr class="empty"><td colspan="4">No signals yet — run <strong>Scan once</strong> or <strong>Live sweep</strong>.</td></tr></tbody></table></div>
+  </section>
+  <div class="chart-slot"></div>
 </section>
+
 <section class="tabpanel" role="tabpanel" id="tab-audio" aria-labelledby="tab-button-audio" tabindex="0" hidden>
-<details class="audio-panel" id="audio-monitor">
-<summary><strong>Audio monitor</strong><span>Levels · spectrum · graphic EQ · recording</span></summary>
-<div class="audio-inner">
-<div class="audio-control-row">
-<label>Output device<select id="output-device"><option value="default">Windows default</option></select></label>
-<label>RF gain<select id="rf-gain"><option value="auto">Auto</option><option>0</option><option>14.4</option><option>19.7</option><option>25.4</option><option selected>32.8</option><option>38.6</option><option>42.1</option><option>49.6</option></select></label>
-<label>Squelch<select id="squelch"><option value="auto">Auto</option><option value="0">Off</option><option>8</option><option>16</option><option>24</option><option>32</option><option>48</option><option>64</option><option>90</option><option>120</option></select></label>
-<label class="volume">Volume <span id="volume-value">65%</span><input id="volume" type="range" min="0" max="100" value="65" aria-label="Volume"></label>
-<button id="mute-audio" aria-pressed="false" type="button">Mute</button><button id="speaker-test" type="button">Test speaker</button>
-</div>
-<div class="small-note" id="capture-note"></div>
-<div class="audio-grid">
-<section class="audio-analysis" aria-label="Audio levels and spectrum">
-<div class="audio-levels"><label>Input peak <meter id="input-meter" min="-96" max="0" value="-96"></meter><span id="input-meter-value"></span></label><label>Output peak <meter id="output-meter" min="-96" max="0" value="-96"></meter><span id="output-meter-value"></span></label><small id="rms-value">—</small></div>
-<h3>Audio spectrum <small>Pre-EQ · dBFS</small></h3><canvas id="audio-spectrum" aria-label="Audio input spectrum"></canvas>
-<h3>Audio waterfall <small>Newest at bottom</small></h3><canvas id="audio-waterfall" aria-label="Audio waterfall"></canvas>
+  <section class="panel card" id="audio-monitor" aria-label="Audio monitor">
+    <div class="controls">
+      <label class="field"><span>Output device</span><select id="output-device"><option value="default">Windows default</option></select></label>
+      <label class="field"><span>RF gain <em>dB</em></span><select id="rf-gain"><option value="auto">Auto</option><option>0</option><option>14.4</option><option>19.7</option><option>25.4</option><option selected>32.8</option><option>38.6</option><option>42.1</option><option>49.6</option></select></label>
+      <label class="field"><span>Squelch</span><select id="squelch"><option value="auto">Auto</option><option value="0">Off</option><option>8</option><option>16</option><option>24</option><option>32</option><option>48</option><option>64</option><option>90</option><option>120</option></select></label>
+      <label class="field volume"><span>Volume <em id="volume-value">65%</em></span><input id="volume" type="range" min="0" max="100" value="65" aria-label="Volume"></label>
+      <div class="buttons"><button type="button" id="mute-audio" aria-pressed="false">Mute</button><button type="button" id="speaker-test">Test speaker</button></div>
+    </div>
+    <p class="hint" id="capture-note"></p>
+    <div class="audio-grid">
+      <section class="subcard" aria-label="Audio levels and spectrum">
+        <div class="levels">
+          <label>Input peak <meter id="input-meter" min="-96" max="0" value="-96"></meter><span id="input-meter-value">−96.0 dBFS</span></label>
+          <label>Output peak <meter id="output-meter" min="-96" max="0" value="-96"></meter><span id="output-meter-value">−96.0 dBFS</span></label>
+          <span class="hint" id="rms-value">—</span>
+        </div>
+        <h3>Audio spectrum <small>pre-EQ · dBFS</small></h3><canvas id="audio-spectrum" aria-label="Audio input spectrum"></canvas>
+        <h3>Audio waterfall <small>newest at bottom</small></h3><canvas id="audio-waterfall" aria-label="Audio waterfall"></canvas>
+      </section>
+      <section class="subcard" aria-label="Graphic equalizer">
+        <div class="card-row"><label class="field"><span>EQ preset</span><select id="eq-preset"></select></label><button type="button" id="reset-eq">Reset</button></div>
+        <svg id="eq-response" viewBox="0 0 320 70" preserveAspectRatio="none" role="img" aria-label="Equalizer response from 50 Hz to 9 kHz"></svg>
+        <div id="eq-sliders"></div>
+      </section>
+    </div>
+    <div class="card-row"><button type="button" id="record-audio" aria-pressed="false">● Record WAV</button><button type="button" id="open-recordings">Open recordings</button><span class="hint" role="status" id="audio-message"></span></div>
+  </section>
+  <div class="chart-slot"></div>
 </section>
-<section class="audio-eq" aria-label="Graphic equalizer"><div class="eq-heading"><label>EQ preset<select id="eq-preset"></select></label><button type="button" id="reset-eq">Reset EQ</button></div>
-<svg id="eq-response" viewBox="0 0 320 70" preserveAspectRatio="none" role="img" aria-label="Equalizer response from 50 Hz to 9 kHz"></svg>
-<div id="eq-sliders"></div></section>
-</div>
-<div class="audio-actions"><button id="record-audio" aria-pressed="false" type="button">● Record WAV</button><button id="open-recordings" type="button">Open recordings</button><span role="status" id="audio-message"></span></div>
-</div></details>
-<div class="chart-slot"></div>
+
+<section class="tabpanel" role="tabpanel" id="tab-radar" aria-labelledby="tab-button-radar" tabindex="0" hidden>
+  <section class="panel card" id="aircraft-radar" aria-label="Aircraft radar">
+    <div class="controls">
+      <label class="field"><span>Source</span><select id="radar-source"><option value="demo">Synthetic demo</option><option value="live">RTL-SDR · live</option></select></label>
+      <label class="field"><span>Antenna gain <em>dB</em></span><select id="radar-gain"><option value="auto">Auto</option><option>19.7</option><option>25.4</option><option>32.8</option><option selected>38.6</option><option>42.1</option><option>49.6</option></select></label>
+      <label class="field"><span>Range <em>mi</em></span><input id="radar-range" type="number" min="10" max="150" step="5" value="60"></label>
+      <div class="buttons"><button type="button" class="primary" id="radar-run">Start radar</button><button type="button" id="radar-stop">Stop</button></div>
+    </div>
+    <p class="hint" id="radar-status">Receives 1090 MHz aircraft broadcasts and plots position fixes around your ZIP center.</p>
+    <div class="radar-grid">
+      <div class="radar-wrap"><canvas id="radar-canvas" aria-label="Aircraft radar plot"></canvas><span class="hint" id="radar-legend">● paired fix · ○ single frame · ▸ track</span></div>
+      <div class="table-wrap"><table aria-label="Aircraft heard"><caption class="sr-only">Aircraft heard</caption><thead><tr><th scope="col">Callsign</th><th scope="col" class="num">Altitude</th><th scope="col" class="num">Speed</th><th scope="col" class="num">Distance</th><th scope="col">Fix</th><th scope="col" class="num">Msgs</th><th scope="col" class="num">Age</th></tr></thead><tbody id="aircraft-rows"><tr class="empty"><td colspan="7">No aircraft yet — start the radar with the antenna connected.</td></tr></tbody></table></div>
+    </div>
+  </section>
 </section>
+
+<section class="tabpanel" role="tabpanel" id="tab-sensors" aria-labelledby="tab-button-sensors" tabindex="0" hidden>
+  <section class="panel card" id="sensor-monitor" aria-label="Environmental sensors">
+    <div class="controls">
+      <label class="field"><span>Source</span><select id="sensor-source"><option value="demo">Synthetic demo</option><option value="live">RTL-SDR · live</option></select></label>
+      <label class="field"><span>Frequency <em>MHz</em></span><input id="sensor-frequency" type="number" min="0.5" max="1766" step="0.01" value="433.92"></label>
+      <div class="buttons"><button type="button" class="primary" id="sensor-run">Listen for sensors</button><button type="button" id="sensor-stop">Stop</button></div>
+    </div>
+    <p class="hint" id="sensor-status">Decodes 433/868 MHz weather, door, and utility telemetry with rtl_433.</p>
+    <div class="table-wrap"><table aria-label="Sensor readings"><caption class="sr-only">Sensor readings</caption><thead><tr><th scope="col">Sensor</th><th scope="col" class="num">Time</th><th scope="col">Readings</th></tr></thead><tbody id="sensor-rows"><tr class="empty"><td colspan="3">No readings yet — start the decoder with a dongle connected.</td></tr></tbody></table></div>
+  </section>
+</section>
+
 <section class="tabpanel" role="tabpanel" id="tab-library" aria-labelledby="tab-button-library" tabindex="0" hidden>
-<details class="scan-panel" id="saved-channels">
-<summary><strong>Saved channels</strong><span id="saved-summary">Browse bookmarks or save the current tuning</span></summary>
-<div class="scan-detail" id="saved-tools">
-<label>Filter saved channels<input id="saved-filter" type="search" placeholder="Name, frequency, mode, or list"></label>
-<div class="scan-buttons"><button type="button" id="save-favorite" hidden>Save favorite</button><button type="button" id="saved-export" hidden>Export all (SDR++)</button></div>
-<span id="saved-message" role="status"></span>
-</div>
-<div class="hit-scroll saved-table"><table aria-label="Saved channels"><thead><tr><th scope="col">Frequency · MHz</th><th scope="col">Mode</th><th scope="col">Name</th><th scope="col">List</th><th scope="col" id="saved-actions-heading">Actions</th></tr></thead><tbody id="saved-results"></tbody></table></div>
-<dialog id="saved-dialog" aria-labelledby="saved-dialog-title" aria-describedby="saved-dialog-description">
-<h3 id="saved-dialog-title"></h3><p id="saved-dialog-description"></p>
-<form id="saved-edit-form" method="dialog">
-<label id="saved-name-label">New bookmark name<input id="saved-new-name" maxlength="1024"></label>
-<button id="saved-cancel" type="submit" value="cancel" formnovalidate>Cancel</button><button id="saved-confirm" type="submit" value="apply">Apply</button>
-</form>
-</dialog>
-</details>
-<details class="scan-panel" id="nearby-fm-panel">
-<summary><strong>Nearby FM</strong><span>Licensed transmitters around a ZIP code</span></summary>
-<div id="nearby-fm"></div>
-</details>
+  <section class="panel card" id="saved-channels" aria-label="Saved channels">
+    <div class="controls">
+      <label class="field grow"><span>Filter</span><input id="saved-filter" type="search" placeholder="Name, frequency, mode, or list"></label>
+      <div class="buttons"><button type="button" id="save-favorite" hidden>Save favorite</button><button type="button" id="saved-export" hidden>Export all (SDR++)</button></div>
+      <span class="hint" id="saved-message" role="status"></span>
+    </div>
+    <p class="hint" id="saved-summary">Browse bookmarks or save the current tuning</p>
+    <div class="table-wrap"><table aria-label="Saved channels"><caption class="sr-only">Saved channels</caption><thead><tr><th scope="col">Frequency</th><th scope="col">Mode</th><th scope="col">Name</th><th scope="col">List</th><th scope="col" id="saved-actions-heading">Actions</th></tr></thead><tbody id="saved-results"></tbody></table></div>
+    <dialog id="saved-dialog" aria-labelledby="saved-dialog-title" aria-describedby="saved-dialog-description">
+      <h3 id="saved-dialog-title"></h3><p id="saved-dialog-description"></p>
+      <form id="saved-edit-form" method="dialog">
+        <label id="saved-name-label" class="field"><span>New bookmark name</span><input id="saved-new-name" maxlength="1024"></label>
+        <div class="buttons"><button id="saved-cancel" type="submit" value="cancel" formnovalidate>Cancel</button><button id="saved-confirm" type="submit" value="apply" class="primary">Apply</button></div>
+      </form>
+    </dialog>
+  </section>
+  <section class="panel card" id="nearby-fm-panel" aria-label="Nearby FM">
+    <div id="nearby-fm"></div>
+  </section>
 </section>
 </div>
-<footer><span id="details">Single tuner · displays follow the tuned channel</span><span id="metrics">Waiting for frames</span></footer>
-<nav id="web-links" aria-label="Project links" hidden><a href="https://github.com/thediamondsaint/rtl-radio-desk/tree/main/electron">Electron source &amp; setup</a><a href="legacy.html">Legacy Tkinter feature tour</a></nav>
-</main></body></html>
+
+<footer class="appbar">
+  <span class="hint" id="footer-hint">Charts are centred on the tuned frequency · <button type="button" class="link" id="help-open" aria-keyshortcuts="?">Shortcuts</button></span>
+  <span class="metrics" id="metrics">Waiting for frames</span>
+</footer>
+<nav id="web-links" aria-label="Project links" hidden><a href="https://github.com/thediamondsaint/rtl-radio-desk/tree/main/electron">Electron source</a><a href="legacy.html">Legacy Tkinter tour</a></nav>
+</main>
+
+<dialog id="palette" aria-labelledby="palette-title">
+  <h3 id="palette-title">Commands</h3>
+  <input id="palette-input" type="search" placeholder="Type a command, frequency, or band…" aria-controls="palette-list" aria-expanded="true" autocomplete="off">
+  <ul id="palette-list" role="listbox" aria-label="Matching commands"></ul>
+  <p class="hint" id="palette-hint">↑↓ to choose · Enter to run · Esc to close</p>
+</dialog>
+
+<dialog id="help-dialog" aria-labelledby="help-title">
+  <h3 id="help-title">Keyboard shortcuts</h3>
+  <dl class="keys">
+    <dt>Ctrl K</dt><dd>Command palette</dd>
+    <dt>1 … 6</dt><dd>Switch view</dd>
+    <dt>Space</dt><dd>Start or restart the receiver</dd>
+    <dt>Esc</dt><dd>Stop the receiver</dd>
+    <dt>F</dt><dd>Freeze or resume the charts</dd>
+    <dt>/</dt><dd>Focus the frequency box</dd>
+    <dt>↑ ↓</dt><dd>Step the frequency</dd>
+    <dt>S</dt><dd>Scan the selected band once</dd>
+    <dt>?</dt><dd>This list</dd>
+  </dl>
+  <div class="buttons"><button type="button" id="help-close" class="primary">Close</button></div>
+</dialog>
+</body></html>

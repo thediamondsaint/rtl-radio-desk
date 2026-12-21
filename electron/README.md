@@ -16,7 +16,19 @@ Select **RTL-SDR · live**, enter a frequency, choose an analog mode (WFM, NFM, 
 
 ## Views
 
-The interface is four tabs under the receiver toolbar, which stays available everywhere: **Monitor** (RF spectrum, RF waterfall, PCM waveform), **Scanner** (band tools and results with the RF charts), **Audio** (levels, audio spectrum and waterfall, EQ, recording), and **Library** (saved channels and Nearby FM). The shared chart canvases move with the tab, so switching views never restarts capture. Arrow keys move between tabs.
+Six tabs sit under the receiver toolbar, which stays available everywhere: **Monitor** (RF spectrum, RF waterfall, PCM waveform), **Scanner** (band tools and results with the RF charts), **Audio** (levels, audio spectrum and waterfall, EQ, recording), **Radar** (ADS-B aircraft), **Sensors** (rtl_433 telemetry), and **Library** (saved channels and Nearby FM). The shared chart canvases move with the tab, so switching views never restarts capture.
+
+Keyboard first, like a modern desktop tool: **Ctrl K** opens a command palette for every action, band, and view; **1**–**6** switch views, **Space** starts or restarts, **Esc** stops, **F** freezes the charts, **S** scans the selected band, **/** focuses the frequency box, **?** lists the shortcuts. On the charts, hovering reads the trace under the pointer and clicking retunes the receiver to it; the header always shows the current peak. The active view, band, radar range, and source are remembered between sessions. Arrow keys also move between tabs.
+
+## Radar and Sensors
+
+**Radar** plots 1090 MHz ADS-B position fixes on a polar plot centred on your saved ZIP: paired fixes as filled markers, single-frame reports hollow, with heading vectors, trails, and a sortable table of callsign, altitude, speed, distance, message count, and age. **Sensors** decodes 433/868 MHz telemetry with `rtl_433` and keeps the newest reading per sensor, formatted like the legacy app (for example `21.5 °C · 44 % RH · 1013.2 hPa`). Both views have a synthetic source that needs no tuner, and both run as separate supervised Python streams (`aircraft_stream.py`, `sensor_stream.py`) that emit validated `@radio` JSON on stderr, so a decoder crash cannot take down the UI.
+
+Live radar and sensors need the tuner; only one feature can use it at a time. `python -m unittest test_aircraft_stream test_sensor_stream` covers parsing, validation, and shutdown offline; `npm exec -- electron ./e2e-tabs.cjs` covers the views, palette, shortcuts, and demo rendering.
+
+## Desktop shortcut and icon
+
+`npm run icon` redraws `assets/radio-desk.ico` (stdlib only), and `npm run shortcut` writes **Radio Desk** to the desktop pointing at Electron with that icon — or use `make-shortcut.cmd` in Explorer. `npm run shot -- <view> <file.png>` captures the UI for review or docs where GPU capture is available.
 
 ## Band scanner
 
@@ -32,7 +44,7 @@ Open **Audio monitor** for input and output peak meters, RMS, an audio-frequency
 
 **Nearby FM** reads the cached station directory for a ZIP code and radius, lists licensed transmitters nearest-first with distance, and tunes a station in WFM. **Update** reads the cache only; **Refresh directory** is the single action that contacts providers and updates the local cache. Opening the panel uses the saved profile ZIP when the field is empty.
 
-Offline checks: `npm test`, then `npm run e2e` for the five Electron smokes (spectrum/scan, audio, saved channels, FM renderer, FM IPC). Python side: `python -m unittest test_saved_channels test_fm_directory` from the repo root, plus `python electron/verify-live.py` with the tuner connected.
+Offline checks: `npm test`, then `npm run e2e` for the six Electron smokes (shell/tabs, spectrum/scan, audio, saved channels, FM renderer, FM IPC). Python side: `python -m unittest test_saved_channels test_fm_directory` from the repo root, plus `python electron/verify-live.py` with the tuner connected.
 
 ## Design decisions from the research
 

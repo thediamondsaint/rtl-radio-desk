@@ -48,7 +48,7 @@ async function browserDemo() {
   try {
     await browser.loadURL(`http://127.0.0.1:${server.address().port}/index.html`);
     const {exec,until}=helpers(browser);
-    await exec(`document.querySelector('#saved-channels').open=true`);
+    await exec(`document.querySelector('#tab-button-library').click()`);
     await until(`${text('#saved-results')}.includes('Demo')`);
     assert.ok(await exec(`typeof window.radio==='undefined' && document.querySelector('#save-favorite').hidden`));
     assert.ok(!(await exec(`${text('#saved-results')}.includes('Tower Café')`)));
@@ -62,7 +62,7 @@ app.once('browser-window-created',(_event,win)=>{
   win.webContents.once('did-finish-load',async()=>{
     try {
       await until(`document.querySelector('#saved-channels')!==null`);
-      await exec(`document.querySelector('#saved-channels').open=true`);
+      await exec(`document.querySelector('#tab-button-library').click()`);
       await until(`${text('#saved-results')}.includes('Tower Café')`);
       await exec(`const filter=document.querySelector('#saved-filter');filter.value='TOWER nfm';filter.dispatchEvent(new Event('input'));`);
       await until(`document.querySelectorAll('#saved-results tr').length===0`);

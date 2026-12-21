@@ -9,9 +9,9 @@ Electron is the front end for new work, but the Tkinter launcher stays available
 | Audio monitor | Spectrum, waterfall, PCM waveform, input/output meters, tuning steps, eight-band EQ with presets, gain, squelch, device selection, test tone and WAV controls | Verify live device changes, EQ, and WAV recording on hardware |
 | Nearby FM | ZIP/radius, cached directory with distance, WFM tuning; desktop IPC + hosted message | Directory refresh against live providers; last-scan correlation |
 | Saved channels | List, filter, tune, save favorite, rename, delete, export SDR++ JSON; existing files reused in place | Verify against a real personal library before retiring the legacy browser |
-| Aircraft radar | Existing ADS-B backend | Position/trails, table, receive operation and verification |
+| Aircraft radar | **Ported** (polar plot, trails, table, demo + live stream) | Hardware verification of live reception |
 | Public safety | Existing analog watch bank and SDRTrunk integration | Bank management, hold/priority, activity history and clear digital channel handoff |
-| Sensors | Existing rtl_433 backend | Settings, live telemetry and stop/ownership verification |
+| Sensors | **Ported** (decoder, newest-per-sensor log, demo + live stream) | Hardware verification of live decoding |
 | Setup and distribution | `Start Radio Desk.cmd` and offline demo available | First-run checks, installer/driver guidance and Verify button, packaging once parity is reached |
 
 ## Retirement gate

@@ -1,6 +1,7 @@
 function installAudioMonitor(api,worker,{hosted,isFrozen,source,status,audible}) {
   const $=id=>document.getElementById(id);
   const panel=$('audio-monitor'), record=$('record-audio'), message=$('audio-message');
+  const visible=()=>!panel.closest('.tabpanel')?.hidden && !panel.hidden;
   const model=globalThis.radioAudioModel, storage='radio-desk.audio.v1';
   let preferences;
   try {preferences=JSON.parse(localStorage.getItem(storage)||'null');} catch {preferences=null;}
@@ -45,7 +46,7 @@ function installAudioMonitor(api,worker,{hosted,isFrozen,source,status,audible})
   });
   const putLevel=(id,db)=>{$(id).value=Math.round(db);$(`${id}-value`).textContent=`${db.toFixed(1)} dBFS`;};
   function meter(received) {
-    if(isFrozen() || !panel.open)return;
+    if(isFrozen() || !visible())return;
     lastReading=Date.now();
     putLevel('input-meter',received.peak);putLevel('output-meter',received.outputPeak);
     $('rms-value').textContent=`RMS ${received.rms.toFixed(1)} dBFS`;
@@ -107,7 +108,7 @@ function installAudioMonitor(api,worker,{hosted,isFrozen,source,status,audible})
   $('open-recordings').addEventListener('click',()=>{void api.openRecordings().catch(error);});
   api.audioEvents?.(event=>{
     if(event.type==='audio') {
-      if(!panel.open || isFrozen())return;
+      if(!visible() || isFrozen())return;
       meter(event);worker.postMessage({type:'audio-data',event});
     }
     if(event.type==='recording'){if(event.active && !recording) recordAt=Date.now();recording=event.active;show(event.message);state();}
@@ -116,16 +117,15 @@ function installAudioMonitor(api,worker,{hosted,isFrozen,source,status,audible})
   const offscreen=canvases.map(c=>c.transferControlToOffscreen());
   worker.postMessage({type:'audio-canvas',canvases:offscreen},offscreen);
   function resize() {
-    if(!panel.open)return;
+    if(!visible())return;
     const dpr=Math.min(devicePixelRatio,2);
     worker.postMessage({type:'audio-size',sizes:canvases.map(c=>[Math.max(1,Math.round(c.clientWidth*dpr)),Math.max(1,Math.round(c.clientHeight*dpr))]),dpr});
   }
   const observer=new ResizeObserver(resize);canvases.forEach(c=>observer.observe(c));
-  panel.addEventListener('toggle',()=>{
-    worker.postMessage({type:'audio-visible',value:panel.open});
-    if(panel.open){resize();void deviceList();}
-  });
+  // Tab switching drives audio visibility in renderer.js; the first visit is lazy.
+  function shown(){resize();void deviceList();loadReadings();}
+  function loadReadings(){void deviceList();}
   setInterval(()=>{if(lastReading && Date.now()-lastReading>900 && !isFrozen())resetMeters();if(recording)state();},350);
   selectPresets();syncCurve();sendMix();state();
-  return {meter,state,settings(hz,mode){return model.validateAudio({...mix,squelch:auto?(hz>=30000000&&['AM','NFM'].includes(mode)?24:0):mix.squelch});}};
+  return {meter,state,shown,settings(hz,mode){return model.validateAudio({...mix,squelch:auto?(hz>=30000000&&['AM','NFM'].includes(mode)?24:0):mix.squelch});}};
 }

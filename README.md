@@ -20,7 +20,7 @@ Electron now covers the live RF spectrum and waterfall, the band scanner (40 ban
 
 ## Legacy Tkinter scanner
 
-Keep using `Start Scanner.cmd` or `python scanner.py` for the features not yet ported, including aircraft tracking, sensor decoding, the full audio monitor, and saved-channel management. Electron now has the band catalogue, live sweeps, and Smart Hunt; its new receiver paths still need hardware verification.
+Electron now covers the band catalogue, live sweeps, Smart Hunt, the audio monitor, saved channels, Nearby FM, aircraft radar, and the sensor decoder, and it has a **Radio Desk** desktop shortcut with its own icon. Keep `Start Scanner.cmd` or `python scanner.py` as the fallback while the Electron receiver paths finish hardware verification.
 
 ### Legacy first run
 

@@ -13,20 +13,24 @@ const {validateScan,bandAxis,demoScanner}=require('./scan-model.js');
 const {scanEvents}=require('./scan-protocol.cjs');
 const {defaults,validateAudio,validateMix,validDevice}=require('./audio-model.js');
 const {service:savedChannels}=require('./saved-channels.cjs');
+const {validateRadar,validateSensors}=require('./stream-args.cjs');
 
 const url = 'radio-desk://app/index.html';
-const assets = new Set(['/index.html','/renderer.js','/charts.js','/demo.js','/app.css','/catalogue.js','/scan-model.js','/scan-ui.js','/audio-model.js','/audio-ui.js','/audio-viz.js','/saved-ui.js','/fm-ui.js']);
+const assets = new Set(['/index.html','/renderer.js','/charts.js','/demo.js','/app.css','/catalogue.js','/scan-model.js','/scan-ui.js','/audio-model.js','/audio-ui.js','/audio-viz.js','/saved-ui.js','/fm-ui.js','/radar-model.js','/radar-ui.js','/sensor-model.js','/sensor-ui.js','/palette.js']);
 protocol.registerSchemesAsPrivileged([{scheme:'radio-desk', privileges:{standard:true, secure:true, supportFetchAPI:true}}]);
 const bench = process.argv.includes('--bench');
 const liveTest = process.argv.includes('--live-test');
 const test = bench || liveTest;
 let window, port, mailbox, producer, interval, quitting = false;
+let radarChild = null, sensorChild = null;
 let documentId = 0, manualAudio=false;
 let produced = 0, drawn = 0, signalFrames = 0, t0, stats = [], ages = [], run = 0, chain = Promise.resolve();
 
 const status = (message, phase) => { if (window && !window.isDestroyed()) window.webContents.send('radio:status', {message, phase}); };
 const report = event => { if (window && !window.isDestroyed()) window.webContents.send('radio:scan-event',event); };
 const audioEvent = event => { if(window && !window.isDestroyed()) window.webContents.send('radio:audio-event',event); };
+const radarEvent = event => { if(window && !window.isDestroyed()) window.webContents.send('radio:radar-event',event); };
+const sensorEvent = event => { if(window && !window.isDestroyed()) window.webContents.send('radio:sensor-event',event); };
 const runAudioCommand = args => execPython(python(),['-u',bridge,...args],{timeout:8000,maxBuffer:64*1024,windowsHide:true});
 function sendAudio(command) {
   if(!manualAudio || !producer?.stdin.writable) return false;
@@ -36,11 +40,46 @@ function sendAudio(command) {
 }
 const transaction = fn => { const value = chain.then(fn); chain = value.catch(() => {}); return value; };
 
+function stopStream(which) {
+  const child = which === 'radar' ? radarChild : sensorChild;
+  if (which === 'radar') radarChild = null; else sensorChild = null;
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  try { if (child.stdin.writable) child.stdin.end('stop\n'); } catch { /* already gone */ }
+}
+
+function startStream(which, script, payload, isCurrent) {
+  stopStream(which);
+  const child = spawn(python(), ['-u', join(__dirname, script), `--${which}`, JSON.stringify(payload)],
+    { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+  if (which === 'radar') radarChild = child; else sensorChild = child;
+  const forward = which === 'radar' ? radarEvent : sensorEvent;
+  let errors = '';
+  child.stdin.on('error', () => {});
+  child.stdout.resume(); // streams emit JSON on stderr only
+  child.stderr.on('data', scanEvents(event => {
+    if ((which === 'radar' ? radarChild : sensorChild) !== child) return;
+    if (event.type === 'error') { errors = event.message; status(event.message, 'error'); return; }
+    if (event.type === 'done') { status(event.message, 'idle'); return; }
+    if (event.type === 'status') { status(event.message, 'running'); return; }
+    forward(event);
+  }, line => { errors = line; }));
+  child.on('error', error => {
+    if ((which === 'radar' ? radarChild : sensorChild) === child) status(error.message, 'error');
+  });
+  child.on('close', code => {
+    if ((which === 'radar' ? radarChild : sensorChild) !== child) return;
+    if (which === 'radar') radarChild = null; else sensorChild = null;
+    status(code === 0 ? `${which === 'radar' ? 'Radar' : 'Sensor'} decoder stopped` : errors || `Decoder exited (${code})`,
+      code === 0 ? 'idle' : 'error');
+  });
+}
+
 async function stop() {
   const child = producer;
   producer = null;
   manualAudio=false;
   clearInterval(interval); interval = null;
+  stopStream('radar'); stopStream('sensors');
   mailbox?.reset();
   if (child && child.exitCode === null && child.signalCode === null) {
     const closed = new Promise(resolve => child.once('close', resolve));
@@ -191,8 +230,12 @@ app.whenReady().then(() => {
     return net.fetch(pathToFileURL(join(__dirname,target.pathname.slice(1))).href);
   });
   const harness = /e2e-.*\.cjs$/.test(process.argv[1] || '');
-  window=new BrowserWindow({width:1320,height:920,minWidth:860,minHeight:700,backgroundColor:'#0b1220',
-    title:harness?'Radio Desk · test harness':'Radio Desk · Electron',webPreferences:{preload:join(__dirname,'preload.cjs'),contextIsolation:true,sandbox:true,nodeIntegration:false}});
+  window=new BrowserWindow({width:1320,height:920,minWidth:860,minHeight:700,backgroundColor:'#08090a',
+    title:'Radio Desk',webPreferences:{preload:join(__dirname,'preload.cjs'),contextIsolation:true,sandbox:true,nodeIntegration:false}});
+  const label = harness ? 'Radio Desk · test harness' : 'Radio Desk';
+  // Pin the window title so the document title cannot rename the app window.
+  window.on('page-title-updated', event => { event.preventDefault(); window.setTitle(label); });
+  window.setTitle(label);
   window.webContents.setWindowOpenHandler(() => ({action:'deny'}));
   window.webContents.on('will-navigate', event => event.preventDefault());
   const rendererGone = () => {
@@ -293,6 +336,17 @@ app.whenReady().then(() => {
     const folder=join(home,'Scans','Recordings');
     await mkdir(folder,{recursive:true});
     const error=await shell.openPath(folder);if(error)throw Error(error);
+  });
+  bind('radio:radar',({isCurrent},raw)=>{
+    const payload=validateRadar(raw);
+    if(payload.source==='demo') {startStream('radar','aircraft_stream.py',payload,isCurrent);return {demo:true};}
+    startStream('radar','aircraft_stream.py',payload,isCurrent);
+    return {};
+  });
+  bind('radio:sensors',({isCurrent},raw)=>{
+    const payload=validateSensors(raw);
+    startStream('sensors','sensor_stream.py',payload,isCurrent);
+    return {};
   });
   bind('radio:stop', stop);
   void window.loadURL(url);

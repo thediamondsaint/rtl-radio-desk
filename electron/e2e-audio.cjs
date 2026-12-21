@@ -19,7 +19,7 @@ app.once('browser-window-created',(_event,win)=>{
       await until(`document.querySelectorAll('#eq-sliders input').length===8`);
       const devices=await exec(`window.radio.audioDevices()`);
       assert.ok(devices.devices.length>=1 && devices.presets.length===6,'Windows devices and EQ constants cross the real IPC bridge');
-      await exec(`document.querySelector('#audio-monitor').open=true;document.querySelector('#start').click()`);
+      await exec(`document.querySelector('#tab-button-audio').click();document.querySelector('#start').click()`);
       await until(`document.querySelector('#input-meter').value>-50`);
       await until(`document.querySelector('#output-meter').value>-65`);
       const original=await exec(`document.querySelector('#eq-response polyline').getAttribute('points')`);

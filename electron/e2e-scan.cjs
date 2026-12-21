@@ -20,7 +20,7 @@ app.once('browser-window-created',(_event,win)=>{
   win.webContents.once('did-finish-load',async()=>{
     try {
       await until(`document.querySelectorAll('#band option').length===40`);
-      await exec(`document.querySelector('#band-scanner').open=true;document.querySelector('[value=scan]').click()`);
+      await exec(`document.querySelector('#tab-button-scanner').click();document.querySelector('[value=scan]').click()`);
       await until(`document.querySelector('#status').textContent==='Synthetic scan complete'`);
       assert.ok(await exec(`document.querySelectorAll('#scan-results tr').length>=2`));
       await exec(`document.querySelector('#scan-results .frequency').click()`);
